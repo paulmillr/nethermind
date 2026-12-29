@@ -52,6 +52,10 @@ public sealed class QueryRpcModule(
     IReceiptConfig? receiptConfig = null) : IQueryRpcModule
 {
     private readonly Eip8116Schedule _eip8116 = new(specProvider);
+    private Mip16IndexService? _mip16Index = Mip16IndexService.TryOpenShared(
+        blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource);
+
+    internal void SetMip16Index(Mip16IndexService? index) => _mip16Index = index;
 
     private static readonly QueryKind Blocks = new("blocks", [], ["miner"]);
     private static readonly QueryKind Transactions = new("transactions", ["blocks"], ["from", "to", "selector"]);
@@ -331,12 +335,60 @@ public sealed class QueryRpcModule(
         }
     }
 
+    private const int CandidateBatchBlocks = 64;
+
     private IEnumerable<(ulong, List<Item>)> ScanTransactions(QueryRequest r, ulong from, ulong to, List<IDisposable> owned, CancellationToken cancellationToken)
     {
         CallFilter filter = new(r);
         bool filterFrom = r.Addresses.ContainsKey("from");
         bool needReceipt = NeedsReceipt(r.Fields["transactions"]);
         bool needStatus = NeedsStatus(r.Fields["transactions"]);
+        if (_mip16Index is { } idx)
+        {
+            Mip16Index.ClausePlan plan = Mip16IndexService.BuildTxPlan(r);
+            ulong curLo = Math.Min(from, to);
+            ulong curHi = Math.Max(from, to);
+            if (idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out List<Mip16Index.BlockTx> cands, out ulong lastBlk, out bool hasMore))
+            {
+                while (true)
+                {
+                    ulong lastYielded = ulong.MaxValue;
+                    for (int c = 0; c < cands.Count;)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ulong number = cands[c].BlockNum;
+                        int end = c + 1;
+                        while (end < cands.Count && cands[end].BlockNum == number) end++;
+                        Block block = FindBlock(number);
+                        if (filterFrom) blockchainBridge.RecoverTxSenders(block);
+                        TxReceipt[]? receipts = null;
+                        IReleaseSpec? spec = null;
+                        UInt256? blobFee = null;
+                        Dictionary<int, long>? preByzantiumStatuses = null;
+                        List<Item> found = [];
+                        for (int k = c; k < end; k++)
+                        {
+                            int i = (int)cands[k].TxIndex;
+                            if (i >= block.Transactions.Length) continue;
+                            Transaction transaction = block.Transactions[i];
+                            if (!filter.MatchesTo(transaction.To) || !filter.MatchesSelector(transaction.Data.Span) || !filter.MatchesFrom(transaction.SenderAddress)) continue;
+                            if (needReceipt) receipts ??= GetReceiptsOrThrow(block);
+                            spec ??= specProvider.GetSpec(block.Header);
+                            found.Add(new Item(number, block.Hash!, i, BuildTransactionObject(block, receipts, spec, ref blobFee, i, needStatus, ref preByzantiumStatuses, cancellationToken)));
+                        }
+                        yield return (number, found);
+                        lastYielded = number;
+                        c = end;
+                    }
+                    if (!hasMore) yield break;
+                    if (lastYielded != lastBlk) yield return (lastBlk, []);
+                    if (r.Descending) curHi = lastBlk - 1;
+                    else curLo = lastBlk + 1;
+                    if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
+                        throw new ResourceNotFoundException("query range changed during the scan");
+                }
+            }
+        }
         foreach (ulong number in Range(from, to))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -378,6 +430,42 @@ public sealed class QueryRpcModule(
             r.Addresses.TryGetValue("address", out HashSet<Address>? addresses) ? AddressKeys(addresses) : null,
             r.Topics,
             setId: false);
+        if (_mip16Index is { } idx)
+        {
+            Mip16Index.ClausePlan plan = Mip16IndexService.BuildLogPlan(r);
+            ulong curLo = Math.Min(from, to);
+            ulong curHi = Math.Max(from, to);
+            if (idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out List<Mip16Index.BlockTx> cands, out ulong lastBlk, out bool hasMore))
+            {
+                while (true)
+                {
+                    ulong prevBn = ulong.MaxValue;
+                    ulong lastYielded = ulong.MaxValue;
+                    foreach (Mip16Index.BlockTx bt in cands)
+                    {
+                        if (bt.BlockNum == prevBn) continue;
+                        prevBn = bt.BlockNum;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        BlockHeader hdr = HeaderAt(bt.BlockNum);
+                        List<Item> found = [];
+                        foreach (Item lg in SerializedLogItems(logFinder.FindLogs(filter, hdr, hdr, cancellationToken), owned))
+                            found.Add(lg);
+                        if (r.Descending) found.Reverse();
+                        if (found.Count > 0)
+                        {
+                            yield return (bt.BlockNum, found);
+                            lastYielded = bt.BlockNum;
+                        }
+                    }
+                    if (!hasMore) yield break;
+                    if (lastYielded != lastBlk) yield return (lastBlk, []);
+                    if (r.Descending) curHi = lastBlk - 1;
+                    else curLo = lastBlk + 1;
+                    if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
+                        throw new ResourceNotFoundException("query range changed during the scan");
+                }
+            }
+        }
         ulong cap = Math.Min(rpcConfig.MaxLogsPerResponse > 0 ? (ulong)rpcConfig.MaxLogsPerResponse : ulong.MaxValue, r.Target ?? ulong.MaxValue);
         bool canUseLogIndex = !r.Descending && filter.UseIndex && !filter.AcceptsAnyBlock
             && logIndexStorage.MinBlockNumber is not null && logIndexStorage.MaxBlockNumber is not null;
@@ -619,6 +707,40 @@ public sealed class QueryRpcModule(
             r.IncludeReverted,
             transfersOnly,
             r.Fields[primary]);
+        if (_mip16Index is { } idx)
+        {
+            Mip16Index.ClausePlan plan = Mip16IndexService.BuildFramePlan(r, transfersOnly);
+            ulong curLo = Math.Min(from, to);
+            ulong curHi = Math.Max(from, to);
+            if (idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: true, CandidateBatchBlocks, out List<Mip16Index.BlockTx> cands, out ulong lastBlk, out bool hasMore))
+            {
+                traceSource!.EnsureRangeAvailable(curLo, curHi, cancellationToken);
+                while (true)
+                {
+                    ulong prevBn = ulong.MaxValue;
+                    ulong lastYielded = ulong.MaxValue;
+                    foreach (Mip16Index.BlockTx bt in cands)
+                    {
+                        if (bt.BlockNum == prevBn) continue;
+                        prevBn = bt.BlockNum;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        foreach ((BlockHeader header, List<QueryFrame> frames) in traceSource!.ReadFrames(bt.BlockNum, bt.BlockNum, r.Descending, filter, cancellationToken))
+                        {
+                            List<Item> found = [];
+                            for (int i = 0; i < frames.Count; i++) found.Add(new Item(header.Number, header.Hash!, frames[i].TxPosition, [frames[i]]));
+                            yield return (header.Number, found);
+                            lastYielded = header.Number;
+                        }
+                    }
+                    if (!hasMore) yield break;
+                    if (lastYielded != lastBlk) yield return (lastBlk, []);
+                    if (r.Descending) curHi = lastBlk - 1;
+                    else curLo = lastBlk + 1;
+                    if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: true, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
+                        throw new ResourceNotFoundException("query range changed during the scan");
+                }
+            }
+        }
         foreach ((BlockHeader header, List<QueryFrame> frames) in traceSource!.ReadFrames(Math.Min(from, to), Math.Max(from, to), r.Descending, filter, cancellationToken))
         {
             List<Item> found = [];

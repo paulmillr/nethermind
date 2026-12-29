@@ -1,0 +1,737 @@
+// SPDX-FileCopyrightText: 2026 Demerzel Solutions Limited
+// SPDX-License-Identifier: LGPL-3.0-only
+
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using Autofac;
+using Nethermind.Blockchain.Find;
+using Nethermind.Blockchain.Receipts;
+using Nethermind.Blockchain.Tracing.ParityStyle;
+using Nethermind.Core;
+using Nethermind.Core.Crypto;
+using Nethermind.Core.Extensions;
+using Nethermind.Core.Test.Blockchain;
+using Nethermind.Core.Test.Builders;
+using Nethermind.Db.LogIndex;
+using Nethermind.Evm;
+using Nethermind.Facade.Eth;
+using Nethermind.Facade.Filters;
+using Nethermind.Facade.Find;
+using Nethermind.Int256;
+using Nethermind.JsonRpc.Modules.Eth.Query;
+using NSubstitute;
+using NUnit.Framework;
+
+namespace Nethermind.JsonRpc.Test.Modules.Eth;
+
+[TestFixture]
+public class Mip16IndexTests
+{
+    private static byte[] TestHash(ulong bn, byte branch)
+    {
+        byte[] h = new byte[32];
+        h[0] = branch;
+        BinaryPrimitives.WriteUInt64LittleEndian(h.AsSpan(1, 8), bn);
+        h[31] = 0xaa;
+        return h;
+    }
+
+    private static Mip16Index.BlockEvent TestEvent(ulong b, byte branch, byte[] parent, bool traced, uint txCount, List<Mip16Index.Posting> posts)
+    {
+        byte[] miner = new byte[20];
+        miner[0] = 0x11;
+        return new Mip16Index.BlockEvent(b, TestHash(b, branch), parent, miner, 1_700_000_000UL + b * 12UL, traced, txCount, posts);
+    }
+
+    [Test]
+    public void WyhashAndCrc32CCombine_MatchSpec()
+    {
+        byte[] a = Encoding.UTF8.GetBytes(string.Concat(System.Linq.Enumerable.Repeat("hello-hist0003-prefix-", 97)));
+        byte[] b = Encoding.UTF8.GetBytes(string.Concat(System.Linq.Enumerable.Repeat("world-slots-suffix-123", 131)));
+        byte[] all = [.. a, .. b];
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(Mip16Index.Crc32C("123456789"u8), Is.EqualTo(0xe3069283u));
+            Assert.That(Mip16Index.Crc32CCombine(Mip16Index.Crc32C(a), Mip16Index.Crc32C(b), (ulong)b.Length), Is.EqualTo(Mip16Index.Crc32C(all)));
+            Assert.That(Mip16Index.Wyhash64([], Mip16Index.DefaultSeed), Is.Not.EqualTo(Mip16Index.Wyhash64("hello"u8, Mip16Index.DefaultSeed)));
+        }
+    }
+
+    [Test]
+    public void ThreeWayChunksZeroCopyMergeAndQueries()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            byte[] a1 = new byte[20]; a1[0] = 1;
+            byte[] a2 = new byte[20]; a2[0] = 2;
+            byte[] a3 = new byte[20]; a3[0] = 3;
+            byte[] a4 = new byte[20]; a4[0] = 4;
+            byte[] a5 = new byte[20]; a5[0] = 5;
+            ulong kInline1 = Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, a1);
+            ulong kInline2 = Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, a2);
+            ulong kFlat = Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, a3);
+            ulong kDense = Mip16Index.HashTagAddr(Mip16Index.TagLogAddr, a4);
+            ulong kMed = Mip16Index.HashTagAddr(Mip16Index.TagLogAddr, a5);
+
+            Dictionary<ulong, byte[]> hashes = [];
+            List<Mip16Index.BlockTx> want = [];
+            byte[] prev = new byte[32];
+
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 32, unfinalizedWindow: 8, compactFanin: 4);
+            for (ulong b = 1; b <= 200; b++)
+            {
+                List<Mip16Index.Posting> posts = [];
+                for (uint ti = 0; ti < 10; ti++)
+                {
+                    ulong g = (b - 1) * 10 + ti;
+                    posts.Add(new(kDense, ti));
+                    if (g % 25 == 0)
+                    {
+                        posts.Add(new(kMed, ti));
+                        want.Add(new(b, ti));
+                    }
+                }
+                if (b == 5) posts.Add(new(kInline1, 3));
+                if (b == 7) { posts.Add(new(kInline2, 1)); posts.Add(new(kInline2, 4)); }
+                if (b is >= 10 and < 20) posts.Add(new(kFlat, 2));
+                Mip16Index.BlockEvent ev = TestEvent(b, 1, prev, b != 150, 10, posts);
+                prev = ev.BlockHash;
+                hashes[b] = ev.BlockHash;
+                eng.PushBlock(ev);
+            }
+            eng.VerifyIntegrity();
+            Assert.That(eng.SegmentCount, Is.LessThanOrEqualTo(3));
+
+            Assert.Throws<IOException>(() => Mip16Index.Engine.Open(dir, 1));
+            using Mip16Index.Engine ro = Mip16Index.Engine.OpenReadOnly(dir);
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(eng.CoversRange(1, 200, true, GetHash), Is.False);
+                Assert.That(eng.CoversRange(1, 149, true, GetHash), Is.True);
+                Assert.That(eng.CoversRange(151, 200, true, GetHash), Is.True);
+            }
+
+            List<ulong[]> clauses = [[kDense], [kMed]];
+            Assert.That(eng.TryQueryCandidates(clauses, 1, 200, false, false, GetHash, out List<Mip16Index.BlockTx> asc), Is.True);
+            List<Mip16Index.BlockTx> wantDesc = [.. want];
+            wantDesc.Reverse();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(asc, Is.EqualTo(want));
+                Assert.That(ro.QueryCandidates(clauses, 1, 200, true), Is.EqualTo(wantDesc));
+                Assert.That(ro.QueryCandidates([[kInline1]], 1, 200, false), Is.EqualTo(new List<Mip16Index.BlockTx> { new(5, 3) }));
+                Assert.That(ro.QueryCandidates([[kInline2]], 1, 200, true), Is.EqualTo(new List<Mip16Index.BlockTx> { new(7, 4), new(7, 1) }));
+                Assert.That(ro.QueryCandidates([[kFlat]], 1, 200, false).Count, Is.EqualTo(10));
+                Assert.That(ro.QueryCandidates([[kInline1, kInline2]], 1, 200, false),
+                    Is.EqualTo(new List<Mip16Index.BlockTx> { new(5, 3), new(7, 1), new(7, 4) }));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void FailpointsTornWalReorgsAndGcSafety()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-fp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string unrelated = Path.Combine(dir, "keep-me.txt");
+        File.WriteAllText(unrelated, "do not touch");
+        try
+        {
+            byte[] addr = new byte[20]; addr[0] = 0x42;
+            ulong k = Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr);
+            Dictionary<ulong, byte[]> hashes = [];
+            byte[] prev = new byte[32];
+
+            using (Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 8, unfinalizedWindow: 4, maxSegTxs: 15, compactFanin: 4))
+            {
+                for (ulong b = 1; b <= 10; b++)
+                {
+                    Mip16Index.BlockEvent ev = TestEvent(b, 1, prev, true, 5, [new(k, 1)]);
+                    prev = ev.BlockHash;
+                    hashes[b] = ev.BlockHash;
+                    eng.PushBlock(ev);
+                }
+
+                Mip16Index.FailPointHook = op =>
+                {
+                    if (op == "live.sync") { Mip16Index.FailPointHook = null; throw new IOException("injected live.sync"); }
+                };
+                Mip16Index.BlockEvent ev11 = TestEvent(11, 1, prev, true, 5, [new(k, 0)]);
+                Assert.Throws<IOException>(() => eng.PushBlock(ev11));
+                eng.PushBlock(ev11);
+                prev = ev11.BlockHash;
+                hashes[11] = ev11.BlockHash;
+
+                Mip16Index.FailPointHook = op =>
+                {
+                    if (op == "manifest.syncdir") { Mip16Index.FailPointHook = null; throw new IOException("injected syncdir"); }
+                };
+                Assert.Throws<IOException>(() => eng.FlushSealed());
+                Mip16Index.BlockEvent ev12 = TestEvent(12, 1, prev, true, 5, [new(k, 1)]);
+                eng.PushBlock(ev12);
+                hashes[12] = ev12.BlockHash;
+
+                Assert.Throws<IOException>(() => eng.Reconcile(12, _ => null));
+                Assert.That(eng.IndexedRange()!.Value.hi, Is.EqualTo(12UL));
+
+                hashes[11] = TestHash(11, 2);
+                hashes.Remove(12);
+                ulong next = eng.Reconcile(11, n => hashes.GetValueOrDefault(n));
+                Assert.That(next, Is.LessThanOrEqualTo(11UL));
+                eng.VerifyIntegrity();
+            }
+
+            foreach (string lp in Directory.EnumerateFiles(dir, "live.*.log"))
+            {
+                using FileStream fs = new(lp, FileMode.Append, FileAccess.Write);
+                fs.Write([1, 1, 0, 0, 0xde, 0xad]);
+            }
+            using (Mip16Index.Engine eng2 = Mip16Index.Engine.Open(dir, 1))
+            {
+                Assert.That(eng2.IndexedRange(), Is.Not.Null);
+                eng2.VerifyIntegrity();
+            }
+            Assert.That(File.ReadAllText(unrelated), Is.EqualTo("do not touch"));
+        }
+        finally
+        {
+            Mip16Index.FailPointHook = null;
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void GenesisCoverageAndBatchStreaming()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-gen-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            byte[] a = new byte[20]; a[0] = 0x42;
+            ulong k = Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, a);
+            Dictionary<ulong, byte[]> hashes = new() { [0] = TestHash(0, 1) };
+            byte[] prev = hashes[0];
+
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 8, unfinalizedWindow: 4, compactFanin: 4);
+            for (ulong b = 1; b <= 30; b++)
+            {
+                List<Mip16Index.Posting> posts = b % 2 == 0 ? [new(k, 0), new(k, 2)] : [];
+                Mip16Index.BlockEvent ev = TestEvent(b, 1, prev, true, 3, posts);
+                prev = ev.BlockHash;
+                hashes[b] = ev.BlockHash;
+                eng.PushBlock(ev);
+            }
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+            List<ulong[]> clauses = [[k]];
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(eng.TryQueryCandidates(clauses, 0, 0, false, false, GetHash, out List<Mip16Index.BlockTx> c0), Is.True);
+                Assert.That(c0, Is.Empty);
+                Assert.That(eng.TryQueryCandidates(clauses, 0, 30, false, true, GetHash, out List<Mip16Index.BlockTx> fullAsc), Is.True);
+                Assert.That(eng.TryQueryCandidates(clauses, 0, 30, true, true, GetHash, out List<Mip16Index.BlockTx> fullDesc), Is.True);
+                Assert.That(fullAsc.Count, Is.EqualTo(30));
+                Assert.That(fullDesc.Count, Is.EqualTo(30));
+
+                foreach (int maxBlocks in new[] { 1, 2, 5, 15, 32 })
+                {
+                    foreach (bool desc in new[] { false, true })
+                    {
+                        List<Mip16Index.BlockTx> want = desc ? fullDesc : fullAsc;
+                        List<Mip16Index.BlockTx> got = [];
+                        ulong curLo = 0, curHi = 30;
+                        int batches = 0;
+                        while (true)
+                        {
+                            batches++;
+                            Assert.That(eng.TryQueryCandidatesBatch(clauses, curLo, curHi, desc, true, maxBlocks, GetHash, out List<Mip16Index.BlockTx> chunk, out ulong lastBlk, out bool hasMore), Is.True);
+                            got.AddRange(chunk);
+                            if (!hasMore) break;
+                            if (desc) curHi = lastBlk - 1;
+                            else curLo = lastBlk + 1;
+                        }
+                        Assert.That(got, Is.EqualTo(want));
+                        if (maxBlocks == 1) Assert.That(batches, Is.EqualTo(15));
+                        if (maxBlocks == 15) Assert.That(batches, Is.EqualTo(1));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void InvalidAnchorPreventsOpen()
+    {
+        string dir = Directory.CreateTempSubdirectory("mip16-anchor-").FullName;
+        try
+        {
+            string path = Path.Combine(dir, "anchor.json");
+            Mip16Index.SaveAnchor(dir, 4, TestHash(4, 1));
+            string raw = File.ReadAllText(path);
+            foreach (int end in new[] { raw.Length / 2, raw.Length - 1 })
+            {
+                File.WriteAllText(path, raw[..end]);
+                Assert.Throws<IOException>(() => Mip16Index.Engine.Open(dir));
+                Assert.Throws<IOException>(() => Mip16Index.Engine.OpenReadOnly(dir));
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void CdnSnapshotAnchorAndMixedLiveQuery()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-cdn-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            byte[] addrA = new byte[20]; Array.Fill(addrA, (byte)0xa1);
+            byte[] addrB = new byte[20]; Array.Fill(addrB, (byte)0xb2);
+            byte[] t0 = new byte[32]; Array.Fill(t0, (byte)0x11);
+            byte[] t1 = new byte[32]; Array.Fill(t1, (byte)0x22);
+
+            List<Mip16Index.BlockEvent> cdnEvents = [];
+            for (ulong b = 0; b <= 4; b++)
+            {
+                List<Mip16Index.Posting> posts = b == 2
+                    ? [
+                        new(Mip16Index.HashTagAddr(Mip16Index.TagLogAddr, addrA), 1),
+                        new(Mip16Index.HashTagTopicAny(t0), 1),
+                        new(Mip16Index.HashTagTopicAny(t1), 1),
+                        new(Mip16Index.HashTagAddr(Mip16Index.TagTraceFrom, addrB), 1),
+                    ]
+                    : [];
+                cdnEvents.Add(new Mip16Index.BlockEvent(
+                    b, new byte[32], new byte[32], new byte[20], 0, true, b == 0 ? 0u : 2u, posts));
+            }
+            Mip16Index.BuildCdnSnapshotForTest(dir, 1, cdnEvents, Mip16Index.HistFlagUntypedTopics | Mip16Index.HistFlagNoTx);
+            Mip16Index.SaveAnchor(dir, 3, TestHash(3, 1));
+            Assert.Throws<IOException>(() => Mip16Index.Engine.Open(dir, 0));
+            File.Delete(Path.Combine(dir, "anchor.json"));
+            using (Mip16Index.Engine waiting = Mip16Index.Engine.Open(dir, 0))
+                Assert.That(waiting.Reconcile(3, _ => null), Is.EqualTo(5UL));
+
+            Dictionary<ulong, byte[]> hashes = [];
+            for (ulong b = 0; b <= 8; b++) hashes[b] = TestHash(b, 1);
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 0, sealBlocks: 2, unfinalizedWindow: 1, compactFanin: 4);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(eng.IndexedRange(), Is.EqualTo((0UL, 4UL)));
+                Assert.That(eng.CoversRange(0, 4, false, GetHash), Is.False);
+                Assert.That(eng.Reconcile(8, GetHash), Is.EqualTo(5UL));
+                Mip16Index.Anchor? anc = Mip16Index.ReadAnchor(dir);
+                Assert.That(anc, Is.Not.Null);
+                Assert.That(anc!.Value.Block, Is.EqualTo(4UL));
+                Assert.That(anc.Value.Hash, Is.EqualTo(hashes[4]));
+                Assert.That(eng.CoversRange(0, 4, true, GetHash), Is.True);
+
+                for (ulong b = 5; b <= 8; b++)
+                {
+                    List<Mip16Index.Posting> posts = [];
+                    if (b == 6 || b == 8)
+                    {
+                        uint ti = b == 6 ? 0u : 1u;
+                        posts.Add(new(Mip16Index.HashTagAddr(Mip16Index.TagLogAddr, addrA), ti));
+                        posts.Add(new(Mip16Index.HashTagAddrT0(addrA, t0), ti));
+                        posts.Add(new(Mip16Index.HashTagT0Ti(Mip16Index.TagLogT0T1, t0, t1), ti));
+                        posts.Add(new(Mip16Index.HashTagTopic(0, t0), ti));
+                        posts.Add(new(Mip16Index.HashTagTopic(1, t1), ti));
+                        posts.Add(new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addrB), ti));
+                        posts.Add(new(Mip16Index.HashTagAddr(Mip16Index.TagTraceFrom, addrB), ti));
+                        posts.Add(new(Mip16Index.HashTagAddr(Mip16Index.TagEthOut, addrB), ti));
+                    }
+                    eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 2, posts));
+                }
+                Assert.That(eng.SegmentCount, Is.GreaterThanOrEqualTo(2));
+
+                List<Mip16Index.BlockTx> want = [new(2, 1), new(6, 0), new(8, 1)];
+                List<Mip16Index.BlockTx> wantDesc = [new(8, 1), new(6, 0), new(2, 1)];
+                byte[][][] topics = [[t0], [t1]];
+
+                foreach (bool desc in new[] { false, true })
+                {
+                    List<Mip16Index.BlockTx> exp = desc ? wantDesc : want;
+                    Assert.That(eng.TryQueryCandidatesBatchPlan((fl, _) => Mip16Index.BuildLogClauses(fl, [addrA], topics), 0, 8, desc, false, 64, GetHash, out List<Mip16Index.BlockTx> logs, out _, out _), Is.True);
+                    Assert.That(logs, Is.EqualTo(exp));
+                    Assert.That(eng.TryQueryCandidatesBatchPlan((fl, tr) => Mip16Index.BuildTxClauses(fl, tr, [addrB], null, null), 0, 8, desc, false, 64, GetHash, out List<Mip16Index.BlockTx> txs, out _, out _), Is.True);
+                    Assert.That(txs, Is.EqualTo(exp));
+                    Assert.That(eng.TryQueryCandidatesBatchPlan((fl, _) => Mip16Index.BuildFrameClauses(fl, true, [addrB], null, null), 0, 8, desc, true, 64, GetHash, out List<Mip16Index.BlockTx> xfers, out _, out _), Is.True);
+                    Assert.That(xfers, Is.EqualTo(exp));
+                }
+
+                hashes[5] = TestHash(5, 2);
+                Assert.That(eng.Reconcile(5, GetHash), Is.EqualTo(5UL));
+                Assert.That(eng.IndexedRange(), Is.EqualTo((0UL, 4UL)));
+
+                hashes[4] = TestHash(4, 9);
+                Assert.That(eng.CoversRange(0, 4, false, GetHash), Is.False);
+                Assert.That(eng.Reconcile(5, GetHash), Is.EqualTo(0UL));
+                Assert.That(eng.IndexedRange(), Is.Null);
+                Assert.That(Mip16Index.ReadAnchor(dir), Is.Null);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class IncompleteTraceSource : IStoredTraceSource
+    {
+        public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
+            ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
+        {
+            if (low <= 7 && high >= 7) throw new ResourceNotFoundException("traces of block 7 are not stored");
+            yield break;
+        }
+    }
+
+    [TestCase(65UL)]
+    [TestCase(66UL)]
+    public void MissingInteriorTracesRejectRange(ulong end)
+    {
+        IStoredTraceSource source = new IncompleteTraceSource();
+        Assert.Throws<ResourceNotFoundException>(() => source.EnsureRangeAvailable(1, end, CancellationToken.None));
+    }
+
+    private sealed class MockTraceSource(TestRpcBlockchain chain) : IStoredTraceSource
+    {
+        public ulong PrunedBelow { get; set; }
+
+        private static List<ParityLikeTxTrace> BuildBlockTraces(Block block)
+        {
+            List<ParityLikeTxTrace> list = [];
+            for (int i = 0; i < block.Transactions.Length; i++)
+            {
+                Transaction tx = block.Transactions[i];
+                ParityTraceAction act = new()
+                {
+                    Type = tx.To is null ? "create" : "call",
+                    CallType = tx.To is null ? null : "call",
+                    From = tx.SenderAddress ?? TestItem.AddressA,
+                    To = tx.To ?? ContractAddress.From(tx.SenderAddress ?? TestItem.AddressA, tx.Nonce),
+                    Value = tx.Value,
+                    Gas = tx.GasLimit,
+                    Input = tx.Data.ToArray(),
+                    TraceAddress = Array.Empty<int>(),
+                    Subtraces = [],
+                    Result = new ParityTraceResult { GasUsed = 21_000, Output = [] }
+                };
+                list.Add(new ParityLikeTxTrace
+                {
+                    BlockHash = block.Hash!,
+                    BlockNumber = (ulong)block.Number,
+                    TransactionHash = tx.Hash!,
+                    TransactionPosition = i,
+                    Action = act
+                });
+            }
+            return list;
+        }
+
+        public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
+            ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
+        {
+            for (ulong bn = descending ? high : low; ; bn = descending ? bn - 1 : bn + 1)
+            {
+                if (bn > 0 && bn < PrunedBelow)
+                    throw new ResourceNotFoundException($"traces of block {bn} are not stored");
+                Block blk = chain.BlockFinder.FindBlock(bn)!;
+                yield return (blk.Header, BuildBlockTraces(blk));
+                if (bn == (descending ? low : high)) yield break;
+            }
+        }
+    }
+
+    [Test]
+    public async Task IndexedQueryRpcModule_AscendingDescendingAndGenesisParity()
+    {
+        Hash256 topic = Keccak.Compute("Mip16Adapter(uint256)");
+        byte[] initCode = Prepare.EvmCode
+            .PushData(topic.Bytes.ToArray()).PushData(0).PushData(0).Op(Instruction.LOG1)
+            .Done;
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonceA = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            ulong nonceB = chain.ReadOnlyState.GetNonce(TestItem.AddressB);
+            Transaction tx1 = Build.A.Transaction.WithCode(initCode).WithNonce(nonceA).WithGasLimit(1_000_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            Transaction tx2 = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(100).WithNonce(nonceB).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyB).TestObject;
+            await chain.AddBlock(tx1, tx2);
+        }
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-rpc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            MockTraceSource traces = new(chain);
+            IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+            QueryRpcModule MakeMod(Mip16IndexService? svc)
+            {
+                QueryRpcModule m = new(
+                    chain.BlockFinder,
+                    chain.Bridge,
+                    receipts,
+                    chain.Container.Resolve<ILogFinder>(),
+                    chain.Container.Resolve<FilterStore>(),
+                    chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                    chain.SpecProvider,
+                    chain.RpcConfig,
+                    chain.Container.Resolve<ILogIndexStorage>(),
+                    traces);
+                m.SetMip16Index(svc);
+                return m;
+            }
+
+            using Mip16IndexService idxSvc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, traces, startTimer: false);
+            idxSvc.SyncToHead();
+            ulong head = (ulong)chain.BlockTree.Head!.Number;
+            Assert.That(idxSvc.Covers(0, head, needTraces: true), Is.True);
+
+            IQueryRpcModule nativeMod = MakeMod(null);
+            IQueryRpcModule indexedMod = MakeMod(idxSvc);
+
+            (string Method, string Primary, object Filter)[] cases =
+            [
+                ("eth_queryTransactions", "transactions", new { from = TestItem.AddressB }),
+                ("eth_queryTransactions", "transactions", new { to = TestItem.AddressC }),
+                ("eth_queryLogs", "logs", new { topics = new object?[] { topic } }),
+                ("eth_queryTraces", "traces", new { from = TestItem.AddressB }),
+                ("eth_queryTransfers", "transfers", new { to = TestItem.AddressC }),
+            ];
+
+            foreach ((string method, string primary, object filter) in cases)
+            {
+                foreach (bool desc in new[] { false, true })
+                {
+                    object req = new
+                    {
+                        fromBlock = desc ? head.ToHexString(true) : "0x0",
+                        toBlock = desc ? "0x0" : head.ToHexString(true),
+                        order = desc ? "desc" : "asc",
+                        filter
+                    };
+                    string wantRaw = await RpcTest.TestSerializedRequest(nativeMod, method, req);
+                    string gotRaw = await RpcTest.TestSerializedRequest(indexedMod, method, req);
+                    JsonNode want = JsonNode.Parse(wantRaw)!["result"]!;
+                    JsonNode got = JsonNode.Parse(gotRaw)!["result"]!;
+                    using (Assert.EnterMultipleScope())
+                    {
+                        Assert.That(got["data"]![primary]!.AsArray().Count, Is.GreaterThan(0), $"{method} desc={desc} returned empty");
+                        Assert.That(got.ToJsonString(), Is.EqualTo(want.ToJsonString()), $"{method} desc={desc} mismatch");
+                    }
+                }
+            }
+            // After trace pruning, ALL 4 indexed trace/transfer cases (ASC/DESC) must return -32001 (not empty success).
+            traces.PrunedBelow = 2;
+            Address noMatchAddr = new("0x000000000000000000000000000000000000dead");
+            foreach (string method in new[] { "eth_queryTraces", "eth_queryTransfers" })
+            {
+                foreach (bool desc in new[] { false, true })
+                {
+                    object prunedReq = new
+                    {
+                        fromBlock = desc ? head.ToHexString(true) : "0x1",
+                        toBlock = desc ? "0x1" : head.ToHexString(true),
+                        order = desc ? "desc" : "asc",
+                        filter = new { from = noMatchAddr }
+                    };
+                    string gotPruned = await RpcTest.TestSerializedRequest(indexedMod, method, prunedReq);
+                    JsonNode? errNode = JsonNode.Parse(gotPruned)!["error"];
+                    using (Assert.EnterMultipleScope())
+                    {
+                        Assert.That(errNode, Is.Not.Null, $"{method} desc={desc} succeeded after trace pruning: {gotPruned}");
+                        Assert.That(errNode!["code"]!.GetValue<int>(), Is.EqualTo(ErrorCodes.StandardResourceNotFound), $"{method} desc={desc} wrong error code");
+                    }
+                }
+            }
+
+            // Missing receipts on an interior block MUST return -32001 on indexed tx (with receipt fields) and log queries,
+            // while tx queries without receipt fields still succeed.
+            IReceiptFinder prunedReceipts = Substitute.For<IReceiptFinder>();
+            prunedReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                return blk.Number == 3 ? [] : receipts.Get(blk);
+            });
+            QueryRpcModule prunedRcImpl = new(
+                chain.BlockFinder,
+                chain.Bridge,
+                prunedReceipts,
+                chain.Container.Resolve<ILogFinder>(),
+                chain.Container.Resolve<FilterStore>(),
+                chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                chain.SpecProvider,
+                chain.RpcConfig,
+                chain.Container.Resolve<ILogIndexStorage>(),
+                traces);
+            prunedRcImpl.SetMip16Index(idxSvc);
+            IQueryRpcModule prunedRcMod = prunedRcImpl;
+
+            string prunedLogRes = await RpcTest.TestSerializedRequest(prunedRcMod, "eth_queryLogs", new
+            {
+                fromBlock = "0x1",
+                toBlock = head.ToHexString(true),
+                filter = new { address = noMatchAddr }
+            });
+            string prunedTxRes = await RpcTest.TestSerializedRequest(prunedRcMod, "eth_queryTransactions", new
+            {
+                fromBlock = "0x1",
+                toBlock = head.ToHexString(true),
+                filter = new { from = noMatchAddr }
+            });
+            string prunedTxHashOnlyRes = await RpcTest.TestSerializedRequest(prunedRcMod, "eth_queryTransactions", new
+            {
+                fromBlock = "0x1",
+                toBlock = head.ToHexString(true),
+                filter = new { from = noMatchAddr },
+                fields = new { transactions = new[] { "hash" } }
+            });
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(JsonNode.Parse(prunedLogRes)!["error"]?["code"]?.GetValue<int>(), Is.EqualTo(ErrorCodes.StandardResourceNotFound), prunedLogRes);
+                Assert.That(JsonNode.Parse(prunedTxRes)!["error"]?["code"]?.GetValue<int>(), Is.EqualTo(ErrorCodes.StandardResourceNotFound), prunedTxRes);
+                Assert.That(JsonNode.Parse(prunedTxHashOnlyRes)!["error"], Is.Null, prunedTxHashOnlyRes);
+            }
+
+            // The regenerating finder throws when neither stored receipts nor state are available.
+            IReceiptFinder retained = Substitute.For<IReceiptFinder>();
+            retained.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block block = ci.Arg<Block>();
+                if (block.Number < 4 && block.Transactions.Length != 0)
+                    throw new ResourceNotFoundException("receipts pruned");
+                return receipts.Get(block);
+            });
+            using Mip16IndexService fresh = new(Path.Combine(dir, "retained"), chain.BlockFinder,
+                chain.Bridge, retained, chain.SpecProvider, null);
+            fresh.SyncToHead();
+            Assert.That(fresh.Engine.IndexedRange(), Is.EqualTo((4UL, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void CrossLanguage_CanOpenExternalIndex()
+    {
+        string? env = Environment.GetEnvironmentVariable("MIP16_CROSS_DIR");
+        if (string.IsNullOrEmpty(env)) Assert.Ignore("MIP16_CROSS_DIR not set");
+        using Mip16Index.Engine eng = Mip16Index.Engine.OpenReadOnly(env);
+        eng.VerifyIntegrity();
+        (ulong lo, ulong hi)? rng = eng.IndexedRange();
+        Assert.That(rng, Is.Not.Null);
+        Assert.That(rng!.Value.hi, Is.GreaterThanOrEqualTo(rng.Value.lo));
+        string qPath = Path.Combine(env, "queries.txt");
+        string bPath = Path.Combine(env, "blocks.txt");
+        if (File.Exists(qPath) && File.Exists(bPath))
+        {
+            Dictionary<ulong, byte[]> hashes = [];
+            foreach (string line in File.ReadAllLines(bPath))
+            {
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2) hashes[ulong.Parse(parts[0])] = Convert.FromHexString(parts[1]);
+            }
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+            int checkedCount = 0;
+            using (Assert.EnterMultipleScope())
+            {
+                foreach (string raw in File.ReadAllLines(qPath))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith('#')) continue;
+                    string[] p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    string kind = p[0];
+                    ulong qLo = ulong.Parse(p[1]), qHi = ulong.Parse(p[2]);
+                    bool desc = p[3] == "1";
+                    string arg = p[4];
+                    List<Mip16Index.BlockTx> want = [];
+                    if (p[5] != "-")
+                    {
+                        foreach (string pair in p[5].Split(','))
+                        {
+                            string[] bt = pair.Split(':');
+                            want.Add(new(ulong.Parse(bt[0]), uint.Parse(bt[1])));
+                        }
+                    }
+                    bool ok;
+                    List<Mip16Index.BlockTx> got;
+                    if (kind == "log")
+                    {
+                        string[] parts = arg.Split(':');
+                        byte[] addr = Convert.FromHexString(parts[0]);
+                        byte[][][] topics = [[Convert.FromHexString(parts[1])], [Convert.FromHexString(parts[2])]];
+                        ok = eng.TryQueryCandidatesBatchPlan((fl, _) => Mip16Index.BuildLogClauses(fl, [addr], topics), qLo, qHi, desc, false, 64, GetHash, out got, out _, out _);
+                    }
+                    else if (kind == "tx")
+                    {
+                        byte[] from = Convert.FromHexString(arg);
+                        ok = eng.TryQueryCandidatesBatchPlan((fl, tr) => Mip16Index.BuildTxClauses(fl, tr, [from], null, null), qLo, qHi, desc, false, 64, GetHash, out got, out _, out _);
+                    }
+                    else
+                    {
+                        byte[] from = Convert.FromHexString(arg);
+                        ok = eng.TryQueryCandidatesBatchPlan((fl, _) => Mip16Index.BuildFrameClauses(fl, true, [from], null, null), qLo, qHi, desc, true, 64, GetHash, out got, out _, out _);
+                    }
+                    Assert.That(ok, Is.True, $"query rejected: {line}");
+                    Assert.That(got, Is.EqualTo(want), $"query mismatch: {line}");
+                    checkedCount++;
+                }
+                Assert.That(checkedCount, Is.GreaterThan(0));
+            }
+        }
+    }
+
+    [Test]
+    public void Engine_SetStartBlockIfEmpty()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-start-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1);
+            eng.SetStartBlockIfEmpty(50);
+            ulong next1 = eng.Reconcile(60, _ => null);
+            eng.SetStartBlockIfEmpty(10);
+            ulong next2 = eng.Reconcile(60, _ => null);
+            eng.PushBlock(TestEvent(50, 1, TestHash(49, 1), true, 0, []));
+            eng.SetStartBlockIfEmpty(100);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(next1, Is.EqualTo(50UL));
+                Assert.That(next2, Is.EqualTo(50UL));
+                Assert.That(eng.IndexedRange(), Is.EqualTo((50UL, 50UL)));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+}
