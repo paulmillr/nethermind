@@ -26,6 +26,7 @@ using Nethermind.Facade.Filters;
 using Nethermind.Facade.Find;
 using Nethermind.Int256;
 using Nethermind.JsonRpc.Data;
+using Nethermind.Logging;
 using Nethermind.Serialization.Json;
 
 namespace Nethermind.JsonRpc.Modules.Eth.Query;
@@ -49,11 +50,12 @@ public sealed class QueryRpcModule(
     ILogIndexStorage logIndexStorage,
     IStoredTraceSource? traceSource = null,
     IEthCapabilitiesProvider? capabilitiesProvider = null,
-    IReceiptConfig? receiptConfig = null) : IQueryRpcModule
+    IReceiptConfig? receiptConfig = null,
+    ILogManager? logManager = null) : IQueryRpcModule
 {
     private readonly Eip8116Schedule _eip8116 = new(specProvider);
     private Mip16IndexService? _mip16Index = Mip16IndexService.TryOpenShared(
-        blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource);
+        blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource, logManager);
 
     internal void SetMip16Index(Mip16IndexService? index) => _mip16Index = index;
 

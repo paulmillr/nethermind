@@ -15,6 +15,7 @@ using Nethermind.Core.Specs;
 using Nethermind.Evm;
 using Nethermind.Facade;
 using Nethermind.Int256;
+using Nethermind.Logging;
 
 namespace Nethermind.JsonRpc.Modules.Eth.Query;
 
@@ -32,6 +33,7 @@ internal sealed class Mip16IndexService : IDisposable
     private readonly IReceiptFinder _receiptFinder;
     private readonly ISpecProvider _specProvider;
     private readonly IStoredTraceSource? _traceSource;
+    private readonly ILogger _logger;
     private readonly object _syncLock = new();
     private readonly Timer? _timer;
 
@@ -42,12 +44,13 @@ internal sealed class Mip16IndexService : IDisposable
         IBlockchainBridge blockchainBridge,
         IReceiptFinder receiptFinder,
         ISpecProvider specProvider,
-        IStoredTraceSource? traceSource)
+        IStoredTraceSource? traceSource,
+        ILogManager? logManager = null)
     {
         string? dir = Environment.GetEnvironmentVariable("NETHERMIND_MIP16_DIR");
         if (string.IsNullOrEmpty(dir)) return null;
         string key = Path.GetFullPath(dir);
-        return Shared.GetOrAdd(key, k => new Mip16IndexService(k, blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource, startTimer: true));
+        return Shared.GetOrAdd(key, k => new Mip16IndexService(k, blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource, startTimer: true, logManager: logManager));
     }
 
     internal Mip16IndexService(
@@ -57,7 +60,8 @@ internal sealed class Mip16IndexService : IDisposable
         IReceiptFinder receiptFinder,
         ISpecProvider specProvider,
         IStoredTraceSource? traceSource,
-        bool startTimer = false)
+        bool startTimer = false,
+        ILogManager? logManager = null)
     {
         _engine = Mip16Index.Engine.Open(dir, 1);
         _blockFinder = blockFinder;
@@ -65,9 +69,22 @@ internal sealed class Mip16IndexService : IDisposable
         _receiptFinder = receiptFinder;
         _specProvider = specProvider;
         _traceSource = traceSource;
+        _logger = (logManager ?? LimboLogs.Instance).GetClassLogger<Mip16IndexService>();
         if (startTimer)
         {
-            _timer = new Timer(_ => SyncToHead(), null, TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
+            _timer = new Timer(_ => SyncToHeadSafe(), null, TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
+        }
+    }
+
+    internal void SyncToHeadSafe()
+    {
+        try
+        {
+            SyncToHead();
+        }
+        catch (Exception e)
+        {
+            if (_logger.IsWarn) _logger.Warn($"MIP-16 index background sync failed: {e}");
         }
     }
 
@@ -193,7 +210,7 @@ internal sealed class Mip16IndexService : IDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ResourceNotFoundException or InvalidOperationException or ObjectDisposedException)
         {
             // Retry on next timer tick if head moved or files raced mid-sync.
-            _ = e.Message;
+            if (_logger.IsWarn) _logger.Warn($"MIP-16 index sync deferred; will retry: {e.Message}");
         }
         finally
         {
@@ -303,10 +320,10 @@ internal sealed class Mip16IndexService : IDisposable
                 }
                 tracedOk = frameCount > 0;
             }
-            catch (Exception e) when (e is ResourceNotFoundException or TraceDataLimitExceededException or QueryBudgetExceededException)
+            catch (Exception e) when (e is ResourceNotFoundException or TraceDataLimitExceededException or QueryBudgetExceededException or OperationCanceledException)
             {
-                // Stored traces may not cover every block or may exceed replay buffer limits.
-                _ = e.Message;
+                // Stored traces may not cover every block, or a slow legacy replay may exceed its timeout/buffer.
+                if (_logger.IsDebug) _logger.Debug($"MIP-16 trace indexing skipped for block {block.Number}: {e.Message}");
             }
         }
         return posts;

@@ -18,15 +18,18 @@ using Nethermind.Blockchain.Tracing.ParityStyle;
 using Nethermind.Core;
 using Nethermind.Core.Crypto;
 using Nethermind.Core.Extensions;
+using Nethermind.Core.Specs;
 using Nethermind.Core.Test.Blockchain;
 using Nethermind.Core.Test.Builders;
 using Nethermind.Db.LogIndex;
 using Nethermind.Evm;
+using Nethermind.Facade;
 using Nethermind.Facade.Eth;
 using Nethermind.Facade.Filters;
 using Nethermind.Facade.Find;
 using Nethermind.Int256;
 using Nethermind.JsonRpc.Modules.Eth.Query;
+using Nethermind.Logging;
 using NSubstitute;
 using NUnit.Framework;
 
@@ -61,7 +64,48 @@ public class Mip16IndexTests
         {
             Assert.That(Mip16Index.Crc32C("123456789"u8), Is.EqualTo(0xe3069283u));
             Assert.That(Mip16Index.Crc32CCombine(Mip16Index.Crc32C(a), Mip16Index.Crc32C(b), (ulong)b.Length), Is.EqualTo(Mip16Index.Crc32C(all)));
-            Assert.That(Mip16Index.Wyhash64([], Mip16Index.DefaultSeed), Is.Not.EqualTo(Mip16Index.Wyhash64("hello"u8, Mip16Index.DefaultSeed)));
+            // Wyhash64 final3 known-answer vectors covering all length branches (0, 1..3, 4..16, 17..48, >48) and all four WyS0..WyS3 constants.
+            Assert.That(Mip16Index.Wyhash64([], Mip16Index.DefaultSeed), Is.EqualTo(0x9b8627fdf52f70acUL));
+            Assert.That(Mip16Index.Wyhash64("abc"u8, Mip16Index.DefaultSeed), Is.EqualTo(0x6ccd447edd3df6a5UL));
+            Assert.That(Mip16Index.Wyhash64("hello"u8, Mip16Index.DefaultSeed), Is.EqualTo(0xb814d11fc4ee8c6aUL));
+            Assert.That(Mip16Index.Wyhash64("abcdefghijklmnopqrstuvwxyz"u8, Mip16Index.DefaultSeed), Is.EqualTo(0xedb7219c31d32edbUL));
+            Assert.That(Mip16Index.Wyhash64("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"u8, Mip16Index.DefaultSeed), Is.EqualTo(0x66c613a48b9de6ddUL));
+            Assert.That(Mip16Index.Wyhash64([], 0UL), Is.EqualTo(0x146a6b2ea9984c76UL));
+            Assert.That(Mip16Index.Wyhash64("hello"u8, 0UL), Is.EqualTo(0x00ec2e2094795ab8UL));
+        }
+    }
+
+    [Test]
+    public void SyncToHeadSafe_CatchesAndLogsUnexpectedExceptions()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-safe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            IBlockFinder throwingFinder = Substitute.For<IBlockFinder>();
+            throwingFinder.Head.Returns(_ => throw new FormatException("damaged record"));
+
+            InterfaceLogger innerLogger = Substitute.For<InterfaceLogger>();
+            innerLogger.IsWarn.Returns(true);
+            ILogger logger = new(innerLogger);
+            ILogManager logManager = new OneLoggerLogManager(logger);
+
+            using Mip16IndexService svc = new(
+                dir,
+                throwingFinder,
+                Substitute.For<IBlockchainBridge>(),
+                Substitute.For<IReceiptFinder>(),
+                Substitute.For<ISpecProvider>(),
+                traceSource: null,
+                startTimer: false,
+                logManager: logManager);
+
+            Assert.DoesNotThrow(() => svc.SyncToHeadSafe());
+            innerLogger.Received(1).Warn(Arg.Is<string>(s => s.Contains("damaged record")));
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
         }
     }
 
