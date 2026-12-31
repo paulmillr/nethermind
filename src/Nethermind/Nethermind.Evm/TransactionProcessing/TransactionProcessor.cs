@@ -1970,6 +1970,11 @@ namespace Nethermind.Evm.TransactionProcessing
             ulong remainingGas = TGasPolicy.GetRemainingGas(in gasAvailable);
             if (deployException == EvmExceptionType.None)
             {
+                if (!hasAdoptedCode && !hasEnoughDepositGas && code.Length > 0)
+                {
+                    tracer.ReportCodeDepositSkipped();
+                }
+
                 tracer.ReportActionEnd(remainingGas, created, code);
                 return;
             }

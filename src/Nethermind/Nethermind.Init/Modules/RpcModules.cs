@@ -48,6 +48,7 @@ using Nethermind.Sockets;
 using Nethermind.Specs.ChainSpecStyle;
 using Nethermind.Evm.Tracing;
 using Nethermind.State;
+using Nethermind.Synchronization.ParallelSync;
 using Nethermind.TxPool;
 
 namespace Nethermind.Init.Modules;
@@ -162,7 +163,8 @@ public class RpcModules(IJsonRpcConfig jsonRpcConfig) : Module
                 ctx.ResolveOptional<IStoredTraceSource>(),
                 ctx.ResolveOptional<IEthCapabilitiesProvider>(),
                 startBackground: true,
-                logManager: ctx.ResolveOptional<ILogManager>()));
+                logManager: ctx.ResolveOptional<ILogManager>(),
+                syncProgressResolver: ctx.ResolveOptional<ISyncProgressResolver>()));
         }
     }
 

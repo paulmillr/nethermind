@@ -12,6 +12,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
+using Nethermind.Blockchain;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
 using Nethermind.Blockchain.Tracing.ParityStyle;
@@ -31,6 +32,7 @@ using Nethermind.Int256;
 using Nethermind.JsonRpc.Modules.Eth;
 using Nethermind.JsonRpc.Modules.Eth.Query;
 using Nethermind.Logging;
+using Nethermind.Synchronization.ParallelSync;
 using NSubstitute;
 using NUnit.Framework;
 
@@ -1310,6 +1312,263 @@ public class Mip16IndexTests
             // Directory lock must be released on Dispose so a new instance can immediately open the same directory.
             using Mip16Index.Engine reopened = Mip16Index.Engine.Open(dir, 1);
             Assert.That(reopened, Is.Not.Null);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class CallbackBlockFinder(IBlockFinder inner, Action<ulong> onAccess) : IBlockFinder
+    {
+        public Hash256? HeadHash => inner.HeadHash;
+        public Hash256? GenesisHash => inner.GenesisHash;
+        public Hash256? PendingHash => inner.PendingHash;
+        public Hash256? FinalizedHash => inner.FinalizedHash;
+        public Hash256? SafeHash => inner.SafeHash;
+        public Block? Head => inner.Head;
+        public long CanonicalChainVersion => inner.CanonicalChainVersion;
+        public Block? FindBlock(Hash256 blockHash, BlockTreeLookupOptions options, ulong? blockNumber = null) => inner.FindBlock(blockHash, options, blockNumber);
+        public Block? FindBlock(ulong blockNumber, BlockTreeLookupOptions options)
+        {
+            onAccess(blockNumber);
+            return inner.FindBlock(blockNumber, options);
+        }
+        public bool HasBlock(ulong blockNumber, Hash256 blockHash) => inner.HasBlock(blockNumber, blockHash);
+        public (BlockInfo? Info, ChainLevelInfo? Level) GetInfo(ulong number, Hash256 blockHash) => inner.GetInfo(number, blockHash);
+        public UInt256? GetTotalDifficulty(BlockHeader header) => inner.GetTotalDifficulty(header);
+        public BlockHeader? FindHeader(Hash256 blockHash, BlockTreeLookupOptions options, ulong? blockNumber = null) => inner.FindHeader(blockHash, options, blockNumber);
+        public BlockHeader? FindHeader(ulong blockNumber, BlockTreeLookupOptions options)
+        {
+            onAccess(blockNumber);
+            return inner.FindHeader(blockNumber, options);
+        }
+        public void FindCanonicalHeadersIfBloomMatches(ulong firstBlockNumber, Func<ReadOnlySpan<byte>, bool> bloomMatches, Memory<BlockHeader?> headers, Memory<bool> found) =>
+            inner.FindCanonicalHeadersIfBloomMatches(firstBlockNumber, bloomMatches, headers, found);
+        public void FindCanonicalHeadersIfBloomMatches(ReadOnlyMemory<ulong> blockNumbers, Func<ReadOnlySpan<byte>, bool> bloomMatches, Memory<BlockHeader?> headers, Memory<bool> found) =>
+            inner.FindCanonicalHeadersIfBloomMatches(blockNumbers, bloomMatches, headers, found);
+        public Hash256? FindBlockHash(ulong blockNumber) => inner.FindBlockHash(blockNumber);
+        public bool IsMainChain(BlockHeader blockHeader) => inner.IsMainChain(blockHeader);
+        public bool IsMainChain(Hash256 blockHash, bool throwOnMissingHash = true) => inner.IsMainChain(blockHash, throwOnMissingHash);
+        public BlockHeader? FindBestSuggestedHeader() => inner.FindBestSuggestedHeader();
+        public ulong GetLowestBlock() => inner.GetLowestBlock();
+    }
+
+    private sealed class CallbackTraceSource(IStoredTraceSource inner, Action<ulong> onRead) : IStoredTraceSource
+    {
+        public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
+            ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
+        {
+            onRead(low);
+            return inner.Read(low, high, descending, addresses, cancellationToken);
+        }
+    }
+
+    private sealed class CallbackLogFinder(ILogFinder inner, Action<ulong> onSingleBlock) : ILogFinder
+    {
+        public IEnumerable<FilterLog> FindLogs(LogFilter filter, CancellationToken cancellationToken = default) => inner.FindLogs(filter, cancellationToken);
+
+        public IEnumerable<FilterLog> FindLogs(LogFilter filter, BlockHeader fromBlock, BlockHeader toBlock, CancellationToken cancellationToken = default)
+        {
+            if (fromBlock.Number == toBlock.Number) onSingleBlock(fromBlock.Number);
+            return inner.FindLogs(filter, fromBlock, toBlock, cancellationToken);
+        }
+    }
+
+    [Test]
+    public async Task IndexedQuery_BatchContinuationMiss_FallsBackToNativeScan()
+    {
+        Hash256 topic = Keccak.Compute("Mip16BatchFallback()");
+        byte[] emitLog = Prepare.EvmCode
+            .PushData(topic.Bytes.ToArray()).PushData(0).PushData(0).Op(Instruction.LOG1)
+            .Done;
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstMatch = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonceA = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            ulong nonceB = chain.ReadOnlyState.GetNonce(TestItem.AddressB);
+            Transaction tx1 = Build.A.Transaction.WithCode(emitLog).WithNonce(nonceA).WithGasLimit(1_000_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            Transaction tx2 = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(10).WithNonce(nonceB).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyB).TestObject;
+            await chain.AddBlock(tx1, tx2);
+        }
+
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong triggerBlock = firstMatch + 1; // 2nd candidate in batch 1 ([firstMatch, firstMatch + 1]); batch 2 ([+2..+4]) will miss and resume natively.
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+        MockTraceSource traces = new(chain);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-cont-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            IQueryRpcModule nativeMod = new QueryRpcModule(
+                chain.BlockFinder,
+                chain.Bridge,
+                receipts,
+                chain.Container.Resolve<ILogFinder>(),
+                chain.Container.Resolve<FilterStore>(),
+                chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                chain.SpecProvider,
+                chain.RpcConfig,
+                chain.Container.Resolve<ILogIndexStorage>(),
+                traces);
+
+            (string Method, object Filter)[] cases =
+            [
+                ("eth_queryTransactions", new { from = TestItem.AddressB }),
+                ("eth_queryLogs", new { topics = new object?[] { topic } }),
+                ("eth_queryTraces", new { from = TestItem.AddressB }),
+            ];
+
+            foreach ((string method, object filter) in cases)
+            {
+                string caseDir = Path.Combine(dir, method);
+                Directory.CreateDirectory(caseDir);
+                using Mip16IndexService svc = new(caseDir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, traces, startTimer: false);
+                svc.SyncToHead();
+
+                bool disposed = false;
+                int txBlockHits = 0;
+                void DisposeNow()
+                {
+                    if (!disposed)
+                    {
+                        disposed = true;
+                        svc.Dispose();
+                    }
+                }
+
+                // For transactions, preflight reads FindBlock(triggerBlock) once and batch 1 reads it a 2nd time; dispose on the 2nd hit.
+                CallbackBlockFinder triggerFinder = new(chain.BlockFinder, bn =>
+                {
+                    if (method == "eth_queryTransactions" && bn == triggerBlock && ++txBlockHits >= 2)
+                        DisposeNow();
+                });
+                CallbackLogFinder triggerLogs = new(chain.Container.Resolve<ILogFinder>(), bn =>
+                {
+                    if (method == "eth_queryLogs" && bn == triggerBlock)
+                        DisposeNow();
+                });
+                CallbackTraceSource triggerTraces = new(traces, bn =>
+                {
+                    if (method == "eth_queryTraces" && bn == triggerBlock)
+                        DisposeNow();
+                });
+
+                QueryRpcModule indexedImpl = new(
+                    triggerFinder,
+                    chain.Bridge,
+                    receipts,
+                    triggerLogs,
+                    chain.Container.Resolve<FilterStore>(),
+                    chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                    chain.SpecProvider,
+                    chain.RpcConfig,
+                    chain.Container.Resolve<ILogIndexStorage>(),
+                    triggerTraces,
+                    mip16Index: svc)
+                {
+                    CandidateBatchBlocks = 2
+                };
+
+                object req = new { fromBlock = firstMatch.ToHexString(true), toBlock = head.ToHexString(true), filter };
+                string wantRaw = await RpcTest.TestSerializedRequest(nativeMod, method, req);
+                string gotRaw = await RpcTest.TestSerializedRequest((IQueryRpcModule)indexedImpl, method, req);
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(disposed, Is.True, $"{method} should have triggered continuation miss");
+                    Assert.That(JsonNode.Parse(gotRaw)!["result"]!.ToJsonString(), Is.EqualTo(JsonNode.Parse(wantRaw)!["result"]!.ToJsonString()), $"{method} continuation fallback failed: {gotRaw}");
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_SkippedAncientReceiptsStartsAndDescendingDownloadDoesNotThrash()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-fastsync-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // 1. FastSync=true + DownloadReceiptsInFastSync=false: caps.Receipts.Disabled is true,
+            // but SyncProgressResolver reports both feeds finished -> empty index MUST start on the retained suffix.
+            ulong suffixFloor = head - 1;
+            IReceiptFinder suffixReceipts = Substitute.For<IReceiptFinder>();
+            suffixReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                if ((ulong)blk.Number < suffixFloor && blk.Transactions.Length != 0)
+                    throw new ResourceNotFoundException("ancient receipts skipped");
+                return receipts.Get(blk);
+            });
+            IEthCapabilitiesProvider skippedCaps = Substitute.For<IEthCapabilitiesProvider>();
+            skippedCaps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, head),
+                new ResourceAvailability(true),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, head)));
+            ISyncProgressResolver finishedSync = Substitute.For<ISyncProgressResolver>();
+            finishedSync.IsFastBlocksBodiesFinished().Returns(true);
+            finishedSync.IsFastBlocksReceiptsFinished().Returns(true);
+
+            using (Mip16IndexService skippedSvc = new(Path.Combine(dir, "skipped"), chain.BlockFinder, chain.Bridge, suffixReceipts, chain.SpecProvider, null, startTimer: false, capabilitiesProvider: skippedCaps, syncProgressResolver: finishedSync))
+            {
+                skippedSvc.SyncToHead();
+                Assert.That(skippedSvc.Engine.IndexedRange(), Is.EqualTo((suffixFloor, head)));
+            }
+
+            // 2. Active descending ancient download: existing suffix must NOT be destructively reset while descending,
+            // then backfills once when the ancient download finishes.
+            bool receiptsFinished = false;
+            ulong capOldest = head - 1;
+            IEthCapabilitiesProvider descendingCaps = Substitute.For<IEthCapabilitiesProvider>();
+            descendingCaps.GetCapabilities().Returns(_ => new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, head),
+                new ResourceAvailability(false, capOldest),
+                new ResourceAvailability(false, capOldest),
+                new ResourceAvailability(false, head)));
+            ISyncProgressResolver descendingSync = Substitute.For<ISyncProgressResolver>();
+            descendingSync.IsFastBlocksBodiesFinished().Returns(true);
+            descendingSync.IsFastBlocksReceiptsFinished().Returns(_ => receiptsFinished);
+
+            using Mip16IndexService descSvc = new(Path.Combine(dir, "descending"), chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: false, capabilitiesProvider: descendingCaps, syncProgressResolver: descendingSync);
+            // Seed existing suffix starting at head - 1.
+            descSvc.Engine.SetStartBlockIfEmpty(head - 1);
+            receiptsFinished = true;
+            descSvc.SyncToHead();
+            Assert.That(descSvc.Engine.IndexedRange(), Is.EqualTo((head - 1, head)));
+
+            // Now simulate active descending download publishing earlier floors (head - 3, then 1) while NOT finished.
+            receiptsFinished = false;
+            capOldest = head - 3;
+            descSvc.SyncToHead();
+            Assert.That(descSvc.Engine.IndexedRange(), Is.EqualTo((head - 1, head)), "must not reset while ancient download is still descending");
+
+            capOldest = 1UL;
+            descSvc.SyncToHead();
+            Assert.That(descSvc.Engine.IndexedRange(), Is.EqualTo((head - 1, head)), "must still wait for download completion before resetting");
+
+            // Once the ancient download finishes, a single backfill resets to 1..head.
+            receiptsFinished = true;
+            descSvc.SyncToHead();
+            Assert.That(descSvc.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
         }
         finally
         {

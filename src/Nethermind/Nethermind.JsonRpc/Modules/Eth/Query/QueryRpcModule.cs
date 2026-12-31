@@ -50,6 +50,7 @@ public sealed class QueryRpcModule(
     IStoredTraceSource? traceSource = null,
     IEthCapabilitiesProvider? capabilitiesProvider = null,
     IReceiptConfig? receiptConfig = null,
+    IReceiptStorage? receiptStorage = null,
     Mip16IndexService? mip16Index = null) : IQueryRpcModule
 {
     private readonly Eip8116Schedule _eip8116 = new(specProvider);
@@ -123,8 +124,26 @@ public sealed class QueryRpcModule(
             if (startVersion < 0)
                 throw new ResourceNotFoundException("query range changed during the scan");
 
-            BlockParameter fromParam = r.FromBlock ?? (r.Descending ? BlockParameter.Latest : new BlockParameter(0UL));
-            BlockParameter toParam = r.ToBlock ?? (r.Descending ? new BlockParameter(0UL) : BlockParameter.Latest);
+            QueryBlockBound fromBound = r.FromBlock ?? QueryBlockBound.FromParameter(r.Descending ? BlockParameter.Latest : new BlockParameter(0UL));
+            QueryBlockBound toBound = r.ToBlock ?? QueryBlockBound.FromParameter(r.Descending ? new BlockParameter(0UL) : BlockParameter.Latest);
+            if (fromBound.IsAboveUInt64 || toBound.IsAboveUInt64)
+            {
+                bool inverted = (fromBound.IsAboveUInt64, toBound.IsAboveUInt64) switch
+                {
+                    (true, true) => r.Descending
+                        ? QueryBlockBound.CompareAboveUInt64(fromBound, toBound) < 0
+                        : QueryBlockBound.CompareAboveUInt64(fromBound, toBound) > 0,
+                    (true, false) => !r.Descending,
+                    (false, true) => r.Descending,
+                    _ => false
+                };
+                if (inverted)
+                    throw QueryException.Invalid("invalid block range params");
+                throw new ResourceNotFoundException("block is not available");
+            }
+
+            BlockParameter fromParam = fromBound.Parameter!;
+            BlockParameter toParam = toBound.Parameter!;
             BlockHeader from = Header(fromParam);
             BlockHeader to = fromParam == toParam ? from : Header(toParam);
             if (r.Descending ? from.Number < to.Number : from.Number > to.Number)
@@ -175,16 +194,18 @@ public sealed class QueryRpcModule(
                         traceSource.EnsureRangeAvailable(lo, preByzHi, budget.Token);
                     }
 
-                    IReceiptStorage? receiptStorage = useStoredReceiptFastPath ? receiptFinder as IReceiptStorage : null;
+                    IReceiptStorage? fastReceiptStorage = useStoredReceiptFastPath
+                        ? receiptFinder as IReceiptStorage ?? (receiptFinder is FullInfoReceiptFinder ? receiptStorage : null)
+                        : null;
                     foreach (ulong number in Range(lo, checkHi))
                     {
                         budget.Token.ThrowIfCancellationRequested();
                         bool bodyCertified = number >= bodyFloor;
                         bool postByzantium = eip658Floor is { } f && number >= f;
-                        if (receiptStorage is not null && (!needsStatus || postByzantium) && (bodyCertified || (!transactions && !size)))
+                        if (fastReceiptStorage is not null && (!needsStatus || postByzantium) && (bodyCertified || (!transactions && !size)))
                         {
                             BlockHeader header = HeaderAt(number);
-                            if (receipts && header.ReceiptsRoot != Keccak.EmptyTreeHash && !receiptStorage.HasBlock(number, header.Hash!))
+                            if (receipts && header.ReceiptsRoot != Keccak.EmptyTreeHash && !fastReceiptStorage.HasBlock(number, header.Hash!))
                                 throw new ResourceNotFoundException($"receipts of block {number} are not available");
                             continue;
                         }
@@ -402,11 +423,12 @@ public sealed class QueryRpcModule(
                     if ((selected is null || selected.Contains("accessList")) && tx is AccessListTransactionForRpc alTx && alTx.AccessList is { } al)
                     {
                         (int addressesCount, int storageKeysCount) = al.ToAccessList().Count;
-                        size += 50L * addressesCount + 69L * storageKeysCount;
+                        // Each serialized entry emits {"address":"0x<40 hex>","storageKeys":[...]}, (74 bytes) plus 69 bytes per storage key.
+                        size += 16L + 74L * addressesCount + 69L * storageKeysCount;
                     }
                     if ((selected is null || selected.Contains("authorizationList")) && tx is SetCodeTransactionForRpc scTx && scTx.AuthorizationList is { } auths)
                     {
-                        size += 220L * System.Linq.Enumerable.Count(auths);
+                        size += 220L * auths.Count;
                     }
                     if ((selected is null || selected.Contains("frames")) && tx is FrameTransactionForRpc fTx && fTx.Frames is { } frames)
                     {
@@ -451,7 +473,7 @@ public sealed class QueryRpcModule(
         }
     }
 
-    private const int CandidateBatchBlocks = 64;
+    internal int CandidateBatchBlocks { get; set; } = 64;
 
     private IEnumerable<(ulong, List<Item>)> ScanTransactions(QueryRequest r, ulong from, ulong to, List<IDisposable> owned, CancellationToken cancellationToken)
     {
@@ -527,7 +549,10 @@ public sealed class QueryRpcModule(
                     nextExpected = r.Descending ? curHi : curLo;
                     hasNextExpected = true;
                     if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
-                        throw new ResourceNotFoundException("query range changed during the scan");
+                    {
+                        from = nextExpected;
+                        break;
+                    }
                 }
             }
         }
@@ -629,7 +654,10 @@ public sealed class QueryRpcModule(
                     nextExpected = r.Descending ? curHi : curLo;
                     hasNextExpected = true;
                     if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: false, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
-                        throw new ResourceNotFoundException("query range changed during the scan");
+                    {
+                        from = nextExpected;
+                        break;
+                    }
                 }
             }
         }
@@ -916,7 +944,10 @@ public sealed class QueryRpcModule(
                     nextExpected = r.Descending ? curHi : curLo;
                     hasNextExpected = true;
                     if (!idx.TryQueryCandidatesBatchPlan(plan, curLo, curHi, r.Descending, needTraces: true, CandidateBatchBlocks, out cands, out lastBlk, out hasMore))
-                        throw new ResourceNotFoundException("query range changed during the scan");
+                    {
+                        from = nextExpected;
+                        break;
+                    }
                 }
             }
         }

@@ -19,6 +19,7 @@ using Nethermind.Evm;
 using Nethermind.Facade;
 using Nethermind.Int256;
 using Nethermind.Logging;
+using Nethermind.Synchronization.ParallelSync;
 
 namespace Nethermind.JsonRpc.Modules.Eth.Query;
 
@@ -37,6 +38,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private readonly ISpecProvider _specProvider;
     private readonly IStoredTraceSource? _traceSource;
     private readonly IEthCapabilitiesProvider? _capabilitiesProvider;
+    private readonly ISyncProgressResolver? _syncProgressResolver;
     private readonly ILogger _logger;
     private readonly object _syncLock = new();
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -61,7 +63,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IStoredTraceSource? traceSource = null,
         IEthCapabilitiesProvider? capabilitiesProvider = null,
         bool startBackground = true,
-        ILogManager? logManager = null)
+        ILogManager? logManager = null,
+        ISyncProgressResolver? syncProgressResolver = null)
         : this(
             dir,
             blockFinder,
@@ -70,6 +73,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             specProvider,
             traceSource,
             capabilitiesProvider,
+            syncProgressResolver,
             startBackground,
             logManager)
     {
@@ -84,7 +88,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IStoredTraceSource? traceSource,
         bool startTimer = false,
         ILogManager? logManager = null,
-        IEthCapabilitiesProvider? capabilitiesProvider = null)
+        IEthCapabilitiesProvider? capabilitiesProvider = null,
+        ISyncProgressResolver? syncProgressResolver = null)
         : this(
             dir,
             blockFinder,
@@ -93,6 +98,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             specProvider,
             traceSource,
             capabilitiesProvider,
+            syncProgressResolver,
             startBackground: startTimer,
             logManager)
     {
@@ -106,6 +112,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         ISpecProvider specProvider,
         IStoredTraceSource? traceSource,
         IEthCapabilitiesProvider? capabilitiesProvider,
+        ISyncProgressResolver? syncProgressResolver,
         bool startBackground,
         ILogManager? logManager)
     {
@@ -116,6 +123,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         _specProvider = specProvider;
         _traceSource = traceSource;
         _capabilitiesProvider = capabilitiesProvider;
+        _syncProgressResolver = syncProgressResolver;
         _logger = (logManager ?? LimboLogs.Instance).GetClassLogger<Mip16IndexService>();
         if (startBackground)
         {
@@ -321,9 +329,17 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             ulong nextNum = eng.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
             if (eng.IndexedRange() != prevRng) dirty = true;
 
-            // If older history became available (e.g. ancient sync finished descending), reset to backfill it
-            // even when the index is already caught up to head (nextNum > headNum).
-            if (headNum > 0 &&
+            // Distinguish an intentionally skipped ancient feed (e.g. FastSync with DownloadReceiptsInFastSync=false,
+            // where SyncProgressResolver reports finished even though EthCapabilities keeps Receipts.Disabled=true)
+            // from an active descending ancient download.
+            bool ancientHistoryPending = _syncProgressResolver is not null
+                ? !_syncProgressResolver.IsFastBlocksBodiesFinished() || !_syncProgressResolver.IsFastBlocksReceiptsFinished()
+                : caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled);
+
+            // Gate destructive backfill on completion of enabled ancient downloads so active descending feeds
+            // do not repeatedly wipe and rebuild the indexed suffix on every sync tick.
+            if (!ancientHistoryPending &&
+                headNum > 0 &&
                 eng.IndexedRange() is { } curRngForBackfill &&
                 curRngForBackfill.lo > 1 &&
                 caps is not null &&
@@ -344,9 +360,9 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 (ulong lo, ulong hi)? curRng = eng.IndexedRange();
                 if (curRng is null)
                 {
-                    // During fast/snap sync before ancient history download is established, defer anchoring
-                    // rather than locking the start block at a temporary high tip.
-                    if (caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled))
+                    // Defer initial anchoring only while enabled ancient downloads are still in progress;
+                    // if ancient receipts are intentionally skipped, start at the verified retained suffix.
+                    if (ancientHistoryPending)
                         return;
 
                     ulong start = FindReadyFloor(nextNum);
