@@ -28,6 +28,7 @@ using Nethermind.Facade.Eth;
 using Nethermind.Facade.Filters;
 using Nethermind.Facade.Find;
 using Nethermind.Int256;
+using Nethermind.JsonRpc.Modules.Eth;
 using Nethermind.JsonRpc.Modules.Eth.Query;
 using Nethermind.Logging;
 using NSubstitute;
@@ -381,11 +382,26 @@ public class Mip16IndexTests
             for (ulong b = 0; b <= 8; b++) hashes[b] = TestHash(b, 1);
             byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
 
+            using (Mip16Index.Engine unanchored = Mip16Index.Engine.Open(dir, 0, sealBlocks: 2, unfinalizedWindow: 1, compactFanin: 4))
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(unanchored.IndexedRange(), Is.EqualTo((0UL, 4UL)));
+                Assert.That(unanchored.HasUnanchoredHashlessSnapshot, Is.True);
+                Assert.That(unanchored.CoversRange(0, 4, false, GetHash), Is.False);
+                // Reconcile must NOT mint anchor.json from local canonical hashes alone.
+                Assert.That(unanchored.Reconcile(8, GetHash), Is.EqualTo(5UL));
+                Assert.That(Mip16Index.ReadAnchor(dir), Is.Null);
+                Assert.That(unanchored.CoversRange(0, 4, false, GetHash), Is.False);
+                Assert.Throws<IOException>(() => unanchored.PushBlock(TestEvent(5, 1, hashes[4], true, 2, [])));
+            }
+
+            // Once an external anchor pins the snapshot boundary, Reconcile and CoversRange certify it.
+            Mip16Index.SaveAnchor(dir, 4, hashes[4]);
             using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 0, sealBlocks: 2, unfinalizedWindow: 1, compactFanin: 4);
             using (Assert.EnterMultipleScope())
             {
                 Assert.That(eng.IndexedRange(), Is.EqualTo((0UL, 4UL)));
-                Assert.That(eng.CoversRange(0, 4, false, GetHash), Is.False);
+                Assert.That(eng.HasUnanchoredHashlessSnapshot, Is.False);
                 Assert.That(eng.Reconcile(8, GetHash), Is.EqualTo(5UL));
                 Mip16Index.Anchor? anc = Mip16Index.ReadAnchor(dir);
                 Assert.That(anc, Is.Not.Null);
@@ -772,6 +788,528 @@ public class Mip16IndexTests
                 Assert.That(next2, Is.EqualTo(50UL));
                 Assert.That(eng.IndexedRange(), Is.EqualTo((50UL, 50UL)));
             }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class ConstantByteList(int count, byte[] item) : IReadOnlyList<byte[]>
+    {
+        public int Count => count;
+        public byte[] this[int index] => item;
+        public IEnumerator<byte[]> GetEnumerator()
+        {
+            for (int i = 0; i < count; i++) yield return item;
+        }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Test]
+    public void BuildClauses_LargeListCounts_DoNotOverflowCombinedKeyGuard()
+    {
+        // 46_341 * 46_341 overflows signed 32-bit int to a negative number (<= 32).
+        const int overflowCount = 46_341;
+        ConstantByteList addrs = new(overflowCount, new byte[20]);
+        ConstantByteList sels = new(overflowCount, new byte[4]);
+        ConstantByteList topics = new(overflowCount, new byte[32]);
+
+        List<ulong[]>? txClauses = Mip16Index.BuildTxClauses(0u, false, null, addrs, sels);
+        List<ulong[]>? logAddrT0 = Mip16Index.BuildLogClauses(0u, addrs, [topics]);
+        List<ulong[]>? logT0T1 = Mip16Index.BuildLogClauses(0u, null, [topics, topics]);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(txClauses, Is.Not.Null);
+            Assert.That(txClauses!, Has.Count.EqualTo(1));
+            Assert.That(txClauses![0], Has.Length.EqualTo(overflowCount));
+
+            Assert.That(logAddrT0, Is.Not.Null);
+            Assert.That(logAddrT0!, Has.Count.EqualTo(2));
+            Assert.That(logAddrT0![0], Has.Length.EqualTo(overflowCount));
+            Assert.That(logAddrT0![1], Has.Length.EqualTo(overflowCount));
+
+            Assert.That(logT0T1, Is.Not.Null);
+            Assert.That(logT0T1!, Has.Count.EqualTo(2));
+            Assert.That(logT0T1![0], Has.Length.EqualTo(overflowCount));
+            Assert.That(logT0T1![1], Has.Length.EqualTo(overflowCount));
+        }
+    }
+
+    [Test]
+    public void HistorySegment_Open_RejectsNegativeOrOverflowSectionOffsets()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-bounds-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using (Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 2, unfinalizedWindow: 0))
+            {
+                eng.PushBlock(TestEvent(1, 1, TestHash(0, 1), true, 1, []));
+                eng.PushBlock(TestEvent(2, 1, TestHash(1, 1), true, 1, []));
+                eng.FlushSealed();
+            }
+
+            string dirFile = Directory.GetFiles(dir, "*.dir").Single();
+            byte[] original = File.ReadAllBytes(dirFile);
+
+            // Corrupt bucketsOff (offset 48) and tracedBitsOff (offset 96) to negative signed long values
+            // with valid CRC32C footers; Engine.Open must reject with IOException, not crash.
+            foreach (int fieldOffset in new[] { 40, 48, 56, 96 })
+            {
+                byte[] mutated = [.. original];
+                BinaryPrimitives.WriteUInt64LittleEndian(mutated.AsSpan(fieldOffset, 8), ulong.MaxValue - 7UL);
+                uint crc = Mip16Index.Crc32C(mutated.AsSpan(0, mutated.Length - 8));
+                BinaryPrimitives.WriteUInt32LittleEndian(mutated.AsSpan(mutated.Length - 8, 4), crc);
+                File.WriteAllBytes(dirFile, mutated);
+
+                Assert.Throws<IOException>(() => Mip16Index.Engine.Open(dir, 1), $"fieldOffset={fieldOffset} should fail validation");
+            }
+
+            // Corrupt hiBlock < loBlock to verify DetectExistingStart rejects bad headers without unverified full Open.
+            byte[] badRange = [.. original];
+            BinaryPrimitives.WriteUInt64LittleEndian(badRange.AsSpan(8, 8), 10UL);
+            BinaryPrimitives.WriteUInt64LittleEndian(badRange.AsSpan(16, 8), 5UL);
+            File.WriteAllBytes(dirFile, badRange);
+            Assert.Throws<IOException>(() => Mip16Index.Engine.Open(dir, 1));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public void Reconcile_HeadInsideSealedSegmentWithMatchingHash_PreservesSealedSegment()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-sealed-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Dictionary<ulong, byte[]> hashes = [];
+            for (ulong b = 0; b <= 6; b++) hashes[b] = TestHash(b, 1);
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 4, unfinalizedWindow: 0);
+            for (ulong b = 1; b <= 4; b++)
+                eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 1, []));
+            eng.FlushSealed();
+            Assert.That(eng.SegmentCount, Is.EqualTo(1));
+
+            // Temporary lagging head inside the sealed segment whose canonical hash matches must NOT drop it.
+            ulong next = eng.Reconcile(2, GetHash);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(next, Is.EqualTo(5UL));
+                Assert.That(eng.SegmentCount, Is.EqualTo(1));
+                Assert.That(eng.IndexedRange(), Is.EqualTo((1UL, 4UL)));
+            }
+
+            // Divergent canonical hash inside the sealed segment MUST roll it back.
+            hashes[2] = TestHash(2, 9);
+            ulong afterFork = eng.Reconcile(2, GetHash);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(afterFork, Is.EqualTo(1UL));
+                Assert.That(eng.SegmentCount, Is.EqualTo(0));
+                Assert.That(eng.IndexedRange(), Is.Null);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task PushBlock_SealAndCompact_AllowsConcurrentReaders()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-conc-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Dictionary<ulong, byte[]> hashes = [];
+            for (ulong b = 0; b <= 30; b++) hashes[b] = TestHash(b, 1);
+            byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
+            byte[] addr = new byte[20];
+            addr[0] = 0x42;
+
+            using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 2, unfinalizedWindow: 1, compactFanin: 2);
+            eng.PushBlock(TestEvent(1, 1, hashes[0], true, 1, [new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr), 0)]));
+
+            using CancellationTokenSource cts = new();
+            int readOps = 0;
+            Task reader = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    if (eng.TryQueryCandidatesBatchPlan((fl, tr) => Mip16Index.BuildTxClauses(fl, tr, [addr], null, null), 1, 1, false, false, 64, GetHash, out List<Mip16Index.BlockTx> cands, out _, out _))
+                    {
+                        Assert.That(cands, Has.Count.EqualTo(1));
+                    }
+                    Interlocked.Increment(ref readOps);
+                }
+            });
+
+            for (ulong b = 2; b <= 24; b++)
+            {
+                List<Mip16Index.Posting> posts = b % 3 == 0 ? [new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr), 0)] : [];
+                eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 1, posts));
+            }
+            eng.FlushSealed();
+            cts.Cancel();
+            await reader;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(readOps, Is.GreaterThan(0));
+                Assert.That(eng.CoversRange(1, 24, true, GetHash), Is.True);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class MismatchedHashTraceSource(TestRpcBlockchain chain, ulong mismatchBlock) : IStoredTraceSource
+    {
+        public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
+            ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
+        {
+            for (ulong bn = descending ? high : low; ; bn = descending ? bn - 1 : bn + 1)
+            {
+                Block blk = chain.BlockFinder.FindBlock(bn)!;
+                BlockHeader hdr = bn == mismatchBlock
+                    ? Build.A.BlockHeader.WithNumber(bn).WithHash(Keccak.Compute("stale-reorg-block")).TestObject
+                    : blk.Header;
+                List<ParityLikeTxTrace> traces = [];
+                for (int i = 0; i < blk.Transactions.Length; i++)
+                {
+                    Transaction tx = blk.Transactions[i];
+                    traces.Add(new ParityLikeTxTrace
+                    {
+                        BlockHash = hdr.Hash!,
+                        BlockNumber = bn,
+                        TransactionHash = tx.Hash!,
+                        TransactionPosition = i,
+                        Action = new ParityTraceAction
+                        {
+                            Type = "call",
+                            CallType = "call",
+                            From = bn == mismatchBlock ? TestItem.AddressD : (tx.SenderAddress ?? TestItem.AddressA),
+                            To = tx.To ?? TestItem.AddressC,
+                            Value = tx.Value,
+                            Gas = tx.GasLimit,
+                            Input = Array.Empty<byte>(),
+                            TraceAddress = Array.Empty<int>(),
+                            Subtraces = [],
+                            Result = new ParityTraceResult { GasUsed = 21_000, Output = Array.Empty<byte>() }
+                        }
+                    });
+                }
+                yield return (hdr, traces);
+                if (bn == (descending ? low : high)) yield break;
+            }
+        }
+    }
+
+    [Test]
+    public async Task ExtractPostings_DiscardsTracesOnBlockHashMismatch()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        for (int b = 0; b < 3; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(10).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-trmismatch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            ulong head = (ulong)chain.BlockTree.Head!.Number;
+            ulong mismatchBlk = head - 1;
+            IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+            MismatchedHashTraceSource badTraces = new(chain, mismatchBlk);
+
+            using Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, badTraces, startTimer: false);
+            svc.SyncToHead();
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(svc.Covers(1, head, needTraces: false), Is.True);
+                Assert.That(svc.Covers(1, head, needTraces: true), Is.False);
+                // Spoofed trace sender TestItem.AddressD from mismatched block must NOT be indexed.
+                List<ulong[]> clauses = [[Mip16Index.HashTagAddr(Mip16Index.TagTraceFrom, TestItem.AddressD.Bytes)]];
+                Assert.That(svc.TryQueryCandidates(clauses, 1, head, false, needTraces: false, out List<Mip16Index.BlockTx> cands), Is.True);
+                Assert.That(cands, Is.Empty);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task IndexedQueryLogs_EmptyCandidateBlockAndPrefixCursorOnCancel()
+    {
+        Hash256 topicA = Keccak.Compute("Mip16EmptyCandA()");
+        Hash256 topicB = Keccak.Compute("Mip16EmptyCandB()");
+        byte[] emitA = Prepare.EvmCode
+            .PushData(topicA.Bytes.ToArray()).PushData(0).PushData(0).Op(Instruction.LOG1)
+            .Done;
+
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        // Add an empty prefix block, then a candidate block, then another candidate block.
+        await chain.AddBlock();
+        ulong bEmptyPrefix = (ulong)chain.BlockTree.Head!.Number;
+
+        ulong nonce1 = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+        Transaction tx1 = Build.A.Transaction.WithCode(emitA).WithNonce(nonce1).WithGasLimit(1_000_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+        await chain.AddBlock(tx1);
+        ulong bFalsePos = (ulong)chain.BlockTree.Head!.Number;
+
+        ulong nonce2 = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+        Transaction tx2 = Build.A.Transaction.WithCode(emitA).WithNonce(nonce2).WithGasLimit(1_000_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+        await chain.AddBlock(tx2);
+        ulong bCancel = (ulong)chain.BlockTree.Head!.Number;
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-logcand-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+            using Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: false);
+            svc.SyncToHead();
+
+            // Custom logFinder returns 0 logs for bFalsePos (completed empty candidate) and stalls/cancels on bCancel.
+            ILogFinder logFinder = Substitute.For<ILogFinder>();
+            logFinder.FindLogs(Arg.Any<LogFilter>(), Arg.Any<BlockHeader>(), Arg.Any<BlockHeader>(), Arg.Any<CancellationToken>())
+                .Returns(ci =>
+                {
+                    BlockHeader fromHdr = ci.ArgAt<BlockHeader>(1);
+                    CancellationToken ct = ci.ArgAt<CancellationToken>(3);
+                    if ((ulong)fromHdr.Number == bCancel)
+                    {
+                        ct.WaitHandle.WaitOne(2_000);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    return Enumerable.Empty<FilterLog>();
+                });
+
+            QueryRpcModule impl = new(
+                chain.BlockFinder,
+                chain.Bridge,
+                receipts,
+                logFinder,
+                chain.Container.Resolve<FilterStore>(),
+                chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                chain.SpecProvider,
+                new JsonRpcConfig { Timeout = 120 },
+                chain.Container.Resolve<ILogIndexStorage>(),
+                mip16Index: svc);
+            IQueryRpcModule mod = impl;
+
+            string raw = await RpcTest.TestSerializedRequest(mod, "eth_queryLogs", new
+            {
+                fromBlock = bEmptyPrefix.ToHexString(true),
+                toBlock = bCancel.ToHexString(true),
+                filter = new { topics = new object?[] { topicA, null } }
+            });
+            JsonNode parsed = JsonNode.Parse(raw)!;
+            Assert.That(parsed["error"], Is.Null, $"expected partial page cursor, got: {raw}");
+            string lastHex = parsed["result"]!["cursorBlock"]!["number"]!.GetValue<string>();
+            Assert.That(Convert.ToUInt64(lastHex, 16), Is.EqualTo(bFalsePos));
+
+            // Also verify empty prefix cursor is preserved when the very first candidate cancels.
+            ILogFinder cancelOnFirst = Substitute.For<ILogFinder>();
+            cancelOnFirst.FindLogs(Arg.Any<LogFilter>(), Arg.Any<BlockHeader>(), Arg.Any<BlockHeader>(), Arg.Any<CancellationToken>())
+                .Returns(ci =>
+                {
+                    CancellationToken ct = ci.ArgAt<CancellationToken>(3);
+                    ct.WaitHandle.WaitOne(2_000);
+                    ct.ThrowIfCancellationRequested();
+                    return Enumerable.Empty<FilterLog>();
+                });
+            IQueryRpcModule prefixMod = new QueryRpcModule(
+                chain.BlockFinder,
+                chain.Bridge,
+                receipts,
+                cancelOnFirst,
+                chain.Container.Resolve<FilterStore>(),
+                chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                chain.SpecProvider,
+                new JsonRpcConfig { Timeout = 120 },
+                chain.Container.Resolve<ILogIndexStorage>(),
+                mip16Index: svc);
+
+            string prefixRaw = await RpcTest.TestSerializedRequest(prefixMod, "eth_queryLogs", new
+            {
+                fromBlock = bEmptyPrefix.ToHexString(true),
+                toBlock = bCancel.ToHexString(true),
+                filter = new { topics = new object?[] { topicA, null } }
+            });
+            JsonNode prefixParsed = JsonNode.Parse(prefixRaw)!;
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(prefixParsed["error"], Is.Null, $"expected empty prefix cursor, got: {prefixRaw}");
+                Assert.That(Convert.ToUInt64(prefixParsed["result"]!["cursorBlock"]!["number"]!.GetValue<string>(), 16), Is.EqualTo(bEmptyPrefix));
+            }
+            _ = topicB;
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_PrunedPrefixRestartsAndFastSyncDefersThenBackfills()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-lifecycle-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // 1. Fast sync: disabled capabilities defer anchoring; then partial floor indexes; then earlier floor backfills.
+            EthCapabilities currentCaps = new(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(true),
+                new ResourceAvailability(true),
+                new ResourceAvailability(true),
+                new ResourceAvailability(true));
+            IEthCapabilitiesProvider capsProvider = Substitute.For<IEthCapabilitiesProvider>();
+            capsProvider.GetCapabilities().Returns(_ => currentCaps);
+
+            using (Mip16IndexService fastSvc = new(Path.Combine(dir, "fast"), chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: false, capabilitiesProvider: capsProvider))
+            {
+                fastSvc.SyncToHead();
+                Assert.That(fastSvc.Engine.IndexedRange(), Is.Null, "must defer anchoring while blocks/receipts are disabled");
+
+                // Simulate partial history available starting at head - 1.
+                ulong partialFloor = head - 1;
+                IReceiptFinder partialReceipts = Substitute.For<IReceiptFinder>();
+                bool fullAvailable = false;
+                partialReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+                {
+                    Block blk = ci.Arg<Block>();
+                    if (!fullAvailable && (ulong)blk.Number < partialFloor && blk.Transactions.Length != 0)
+                        throw new ResourceNotFoundException("not downloaded yet");
+                    return receipts.Get(blk);
+                });
+
+                currentCaps = new(
+                    new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                    new ResourceAvailability(false, partialFloor),
+                    new ResourceAvailability(false, partialFloor),
+                    new ResourceAvailability(false, partialFloor),
+                    new ResourceAvailability(false, partialFloor));
+
+                using Mip16IndexService backfillSvc = new(Path.Combine(dir, "backfill"), chain.BlockFinder, chain.Bridge, partialReceipts, chain.SpecProvider, null, startTimer: false, capabilitiesProvider: capsProvider);
+                backfillSvc.SyncToHead();
+                Assert.That(backfillSvc.Engine.IndexedRange(), Is.EqualTo((partialFloor, head)));
+
+                // Now ancient sync finishes down to block 1 -> service resets and backfills.
+                fullAvailable = true;
+                currentCaps = new(
+                    new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                    new ResourceAvailability(false, 1UL),
+                    new ResourceAvailability(false, 1UL),
+                    new ResourceAvailability(false, 1UL),
+                    new ResourceAvailability(false, 1UL));
+                backfillSvc.SyncToHead();
+                Assert.That(backfillSvc.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+            }
+
+            // 2. Non-empty index whose nextNum falls behind rolling pruning floor restarts at retainedFloor instead of stalling.
+            ulong prunedBelow = head - 1;
+            bool pruned = false;
+            ulong visibleHead = 2;
+            IBlockFinder bf = Substitute.For<IBlockFinder>();
+            bf.Head.Returns(_ => chain.BlockFinder.FindBlock(visibleHead));
+            bf.GetLowestBlock().Returns(_ => pruned ? prunedBelow : 0UL);
+            bf.FindHeader(Arg.Any<ulong>()).Returns(ci =>
+            {
+                ulong n = ci.Arg<ulong>();
+                if (n > visibleHead) return null;
+                if (pruned && n < prunedBelow) return null;
+                return chain.BlockFinder.FindHeader(n);
+            });
+            bf.FindBlock(Arg.Any<ulong>()).Returns(ci =>
+            {
+                ulong n = ci.Arg<ulong>();
+                if (n > visibleHead) return null;
+                if (pruned && n < prunedBelow) return null;
+                return chain.BlockFinder.FindBlock(n);
+            });
+
+            EthCapabilities prunedCaps = new(
+                new ChainHead(visibleHead, chain.BlockFinder.FindHeader(visibleHead)!.Hash!),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 0UL));
+            IEthCapabilitiesProvider prunedCapsProvider = Substitute.For<IEthCapabilitiesProvider>();
+            prunedCapsProvider.GetCapabilities().Returns(_ => prunedCaps);
+
+            using Mip16IndexService pruneSvc = new(Path.Combine(dir, "pruned"), bf, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: false, capabilitiesProvider: prunedCapsProvider);
+            pruneSvc.SyncToHead();
+            Assert.That(pruneSvc.Engine.IndexedRange(), Is.EqualTo((1UL, 2UL)));
+
+            // Advance head and prune below prunedBelow; index must recover and index [prunedBelow..head].
+            visibleHead = head;
+            pruned = true;
+            prunedCaps = new(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, prunedBelow),
+                new ResourceAvailability(false, prunedBelow),
+                new ResourceAvailability(false, prunedBelow),
+                new ResourceAvailability(false, prunedBelow));
+            pruneSvc.SyncToHead();
+            Assert.That(pruneSvc.Engine.IndexedRange(), Is.EqualTo((prunedBelow, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_BackgroundOpenAndDisposeReleasesLock()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        await chain.AddBlock();
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-bgopen-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using (Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: true))
+            {
+                DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!svc.IsReady && DateTime.UtcNow < deadline)
+                    await Task.Delay(10);
+                Assert.That(svc.IsReady, Is.True);
+                await svc.StopAsync();
+            }
+
+            // Directory lock must be released on Dispose so a new instance can immediately open the same directory.
+            using Mip16Index.Engine reopened = Mip16Index.Engine.Open(dir, 1);
+            Assert.That(reopened, Is.Not.Null);
         }
         finally
         {

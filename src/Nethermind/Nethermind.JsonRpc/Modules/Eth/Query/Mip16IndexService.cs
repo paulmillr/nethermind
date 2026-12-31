@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
+using Autofac.Features.AttributeFilters;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
 using Nethermind.Blockchain.Tracing.ParityStyle;
 using Nethermind.Core;
 using Nethermind.Core.Crypto;
+using Nethermind.Core.ServiceStopper;
 using Nethermind.Core.Specs;
+using Nethermind.Crypto;
 using Nethermind.Evm;
 using Nethermind.Facade;
 using Nethermind.Int256;
@@ -22,57 +25,142 @@ namespace Nethermind.JsonRpc.Modules.Eth.Query;
 /// <summary>
 /// Manages an optional standalone HIST0003/LVWL0003 index for <see cref="QueryRpcModule"/>
 /// enabled via the <c>NETHERMIND_MIP16_DIR</c> environment variable.
+/// Owned by the node DI container so startup CRC verification runs off RPC threads and
+/// shutdown cancels background indexing before closing the index lock.
 /// </summary>
-internal sealed class Mip16IndexService : IDisposable
+public sealed class Mip16IndexService : IStoppableService, IDisposable
 {
-    private static readonly ConcurrentDictionary<string, Mip16IndexService> Shared = new();
-
-    private readonly Mip16Index.Engine _engine;
+    private readonly string _dir;
     private readonly IBlockFinder _blockFinder;
-    private readonly IBlockchainBridge _blockchainBridge;
+    private readonly Func<Transaction, bool, Address?> _recoverTxSender;
     private readonly IReceiptFinder _receiptFinder;
     private readonly ISpecProvider _specProvider;
     private readonly IStoredTraceSource? _traceSource;
+    private readonly IEthCapabilitiesProvider? _capabilitiesProvider;
     private readonly ILogger _logger;
     private readonly object _syncLock = new();
-    private readonly Timer? _timer;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly Task? _backgroundTask;
+    private volatile Mip16Index.Engine? _engine;
+    private int _disposed;
+    private bool _warnedUnanchored;
 
-    public Mip16Index.Engine Engine => _engine;
+    internal bool IsReady => _engine is not null;
 
-    public static Mip16IndexService? TryOpenShared(
+    internal Mip16Index.Engine Engine =>
+        _engine ?? throw new InvalidOperationException("MIP-16 index is still initializing");
+
+    public string Description => "MIP-16 index service";
+
+    public Mip16IndexService(
+        string dir,
         IBlockFinder blockFinder,
-        IBlockchainBridge blockchainBridge,
-        IReceiptFinder receiptFinder,
+        IEthereumEcdsa ecdsa,
+        [KeyFilter(IReceiptFinder.RegenerableKey)] IReceiptFinder receiptFinder,
         ISpecProvider specProvider,
-        IStoredTraceSource? traceSource,
+        IStoredTraceSource? traceSource = null,
+        IEthCapabilitiesProvider? capabilitiesProvider = null,
+        bool startBackground = true,
         ILogManager? logManager = null)
+        : this(
+            dir,
+            blockFinder,
+            (tx, useSignatureChainId) => ecdsa.TryRecoverAddress(tx, out Address? sender, useSignatureChainId) ? sender : null,
+            receiptFinder,
+            specProvider,
+            traceSource,
+            capabilitiesProvider,
+            startBackground,
+            logManager)
     {
-        string? dir = Environment.GetEnvironmentVariable("NETHERMIND_MIP16_DIR");
-        if (string.IsNullOrEmpty(dir)) return null;
-        string key = Path.GetFullPath(dir);
-        return Shared.GetOrAdd(key, k => new Mip16IndexService(k, blockFinder, blockchainBridge, receiptFinder, specProvider, traceSource, startTimer: true, logManager: logManager));
     }
 
     internal Mip16IndexService(
         string dir,
         IBlockFinder blockFinder,
         IBlockchainBridge blockchainBridge,
-        IReceiptFinder receiptFinder,
+        [KeyFilter(IReceiptFinder.RegenerableKey)] IReceiptFinder receiptFinder,
         ISpecProvider specProvider,
         IStoredTraceSource? traceSource,
         bool startTimer = false,
-        ILogManager? logManager = null)
+        ILogManager? logManager = null,
+        IEthCapabilitiesProvider? capabilitiesProvider = null)
+        : this(
+            dir,
+            blockFinder,
+            blockchainBridge.RecoverTxSender,
+            receiptFinder,
+            specProvider,
+            traceSource,
+            capabilitiesProvider,
+            startBackground: startTimer,
+            logManager)
     {
-        _engine = Mip16Index.Engine.Open(dir, 1);
+    }
+
+    private Mip16IndexService(
+        string dir,
+        IBlockFinder blockFinder,
+        Func<Transaction, bool, Address?> recoverTxSender,
+        [KeyFilter(IReceiptFinder.RegenerableKey)] IReceiptFinder receiptFinder,
+        ISpecProvider specProvider,
+        IStoredTraceSource? traceSource,
+        IEthCapabilitiesProvider? capabilitiesProvider,
+        bool startBackground,
+        ILogManager? logManager)
+    {
+        _dir = dir;
         _blockFinder = blockFinder;
-        _blockchainBridge = blockchainBridge;
+        _recoverTxSender = recoverTxSender;
         _receiptFinder = receiptFinder;
         _specProvider = specProvider;
         _traceSource = traceSource;
+        _capabilitiesProvider = capabilitiesProvider;
         _logger = (logManager ?? LimboLogs.Instance).GetClassLogger<Mip16IndexService>();
-        if (startTimer)
+        if (startBackground)
         {
-            _timer = new Timer(_ => SyncToHeadSafe(), null, TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
+            _backgroundTask = Task.Run(() => RunBackgroundLoopAsync(_shutdownCts.Token));
+        }
+        else
+        {
+            _engine = Mip16Index.Engine.Open(_dir, 1);
+        }
+    }
+
+    private async Task RunBackgroundLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            Mip16Index.Engine opened = Mip16Index.Engine.Open(_dir, 1);
+            if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                opened.Dispose();
+                return;
+            }
+            _engine = opened;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Interlocked.Exchange(ref _engine, null)?.Dispose();
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            if (_logger.IsWarn) _logger.Warn($"MIP-16 index open failed; falling back to native scans: {e}");
+            return;
+        }
+
+        while (!ct.IsCancellationRequested)
+        {
+            SyncToHeadSafe();
+            try
+            {
+                await Task.Delay(500, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
@@ -88,17 +176,24 @@ internal sealed class Mip16IndexService : IDisposable
         }
     }
 
-    public bool Covers(ulong lo, ulong hi, bool needTraces = false) =>
-        _engine.CoversRange(lo, hi, needTraces, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
+    internal bool Covers(ulong lo, ulong hi, bool needTraces = false) =>
+        _engine is { } eng &&
+        eng.CoversRange(lo, hi, needTraces, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
 
-    public bool TryQueryCandidates(
+    internal bool TryQueryCandidates(
         List<ulong[]> clauses,
         ulong from,
         ulong to,
         bool desc,
         bool needTraces,
-        out List<Mip16Index.BlockTx> candidates) =>
-        _engine.TryQueryCandidates(
+        out List<Mip16Index.BlockTx> candidates)
+    {
+        if (_engine is not { } eng)
+        {
+            candidates = [];
+            return false;
+        }
+        return eng.TryQueryCandidates(
             clauses,
             from,
             to,
@@ -106,8 +201,9 @@ internal sealed class Mip16IndexService : IDisposable
             needTraces,
             n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray(),
             out candidates);
+    }
 
-    public bool TryQueryCandidatesBatchPlan(
+    internal bool TryQueryCandidatesBatchPlan(
         Mip16Index.ClausePlan plan,
         ulong lo,
         ulong hi,
@@ -116,8 +212,16 @@ internal sealed class Mip16IndexService : IDisposable
         int maxBlocks,
         out List<Mip16Index.BlockTx> candidates,
         out ulong lastBlock,
-        out bool hasMore) =>
-        _engine.TryQueryCandidatesBatchPlan(
+        out bool hasMore)
+    {
+        if (_engine is not { } eng)
+        {
+            candidates = [];
+            lastBlock = 0;
+            hasMore = false;
+            return false;
+        }
+        return eng.TryQueryCandidatesBatchPlan(
             plan,
             lo,
             hi,
@@ -128,69 +232,152 @@ internal sealed class Mip16IndexService : IDisposable
             out candidates,
             out lastBlock,
             out hasMore);
+    }
 
-    public void SyncToHead()
+    internal void SyncToHead()
     {
+        if (_shutdownCts.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
         if (!Monitor.TryEnter(_syncLock)) return;
         try
         {
+            Mip16Index.Engine? eng = _engine;
+            if (eng is null || _shutdownCts.IsCancellationRequested) return;
+
             BlockHeader? head = _blockFinder.Head?.Header;
             if (head is null) return;
             ulong headNum = (ulong)head.Number;
 
-            (ulong lo, ulong hi)? prevRng = _engine.IndexedRange();
-            ulong nextNum = _engine.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
-            bool dirty = _engine.IndexedRange() != prevRng;
+            if (eng.HasUnanchoredHashlessSnapshot)
+            {
+                if (!_warnedUnanchored && _logger.IsWarn)
+                {
+                    _warnedUnanchored = true;
+                    _logger.Warn("MIP-16 index contains an unanchored hashless snapshot; provide anchor.json to certify and extend it.");
+                }
+                return;
+            }
+
+            EthCapabilities? caps = _capabilitiesProvider?.GetCapabilities();
+            bool BlockReady(ulong bn)
+            {
+                // Empty blocks can precede a pruned receipt range. Probe through them.
+                for (; ; bn++)
+                {
+                    if (_shutdownCts.IsCancellationRequested) return false;
+                    Block? b = _blockFinder.FindBlock(bn);
+                    if (b is null) return false;
+                    if (b.Transactions.Length != 0)
+                    {
+                        try
+                        {
+                            return _receiptFinder.Get(b).Length == b.Transactions.Length;
+                        }
+                        catch (ResourceNotFoundException)
+                        {
+                            return false;
+                        }
+                    }
+                    if (bn == headNum) return true;
+                }
+            }
+
+            ulong FindReadyFloor(ulong searchStart)
+            {
+                if (searchStart > headNum) return searchStart;
+                if (BlockReady(searchStart)) return searchStart;
+                if (!BlockReady(headNum)) return headNum + 1;
+                ulong lo = searchStart + 1;
+                ulong hi = headNum;
+                while (lo < hi)
+                {
+                    ulong mid = lo + (hi - lo) / 2;
+                    if (BlockReady(mid)) hi = mid;
+                    else lo = mid + 1;
+                }
+                return lo;
+            }
+
+            ulong retainedFloor = Math.Max(
+                _blockFinder.GetLowestBlock(),
+                Math.Max(caps?.Blocks.OldestBlock ?? 0UL, caps?.Receipts.OldestBlock ?? 0UL));
+
+            bool dirty = false;
+            // If rolling pruning already removed the canonical header at our indexed tip, restart at the retained floor
+            // before Reconcile fails looking up that pruned header.
+            if (eng.IndexedRange() is { } preRng &&
+                preRng.hi < retainedFloor &&
+                retainedFloor <= headNum &&
+                _blockFinder.FindHeader(preRng.hi) is null)
+            {
+                ulong restartAt = FindReadyFloor(retainedFloor);
+                if (restartAt <= headNum)
+                {
+                    eng.ResetToStart(restartAt);
+                    dirty = true;
+                }
+            }
+
+            (ulong lo, ulong hi)? prevRng = eng.IndexedRange();
+            ulong nextNum = eng.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
+            if (eng.IndexedRange() != prevRng) dirty = true;
+
+            // If older history became available (e.g. ancient sync finished descending), reset to backfill it
+            // even when the index is already caught up to head (nextNum > headNum).
+            if (headNum > 0 &&
+                eng.IndexedRange() is { } curRngForBackfill &&
+                curRngForBackfill.lo > 1 &&
+                caps is not null &&
+                !caps.Blocks.Disabled &&
+                !caps.Receipts.Disabled)
+            {
+                ulong availFloor = Math.Max(1UL, Math.Max(caps.Blocks.OldestBlock ?? 1UL, caps.Receipts.OldestBlock ?? 1UL));
+                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && BlockReady(availFloor))
+                {
+                    eng.ResetToStart(availFloor);
+                    nextNum = availFloor;
+                    dirty = true;
+                }
+            }
 
             if (headNum > 0 && nextNum <= headNum)
             {
-                if (_engine.IndexedRange() is null)
+                (ulong lo, ulong hi)? curRng = eng.IndexedRange();
+                if (curRng is null)
                 {
-                    ulong start = nextNum;
-                    bool BlockReady(ulong bn)
-                    {
-                        // Empty blocks can precede a pruned receipt range. Probe through them.
-                        for (; ; bn++)
-                        {
-                            Block? b = _blockFinder.FindBlock(bn);
-                            if (b is null) return false;
-                            if (b.Transactions.Length != 0)
-                            {
-                                try
-                                {
-                                    return _receiptFinder.Get(b).Length == b.Transactions.Length;
-                                }
-                                catch (ResourceNotFoundException)
-                                {
-                                    return false;
-                                }
-                            }
-                            if (bn == headNum) return true;
-                        }
-                    }
-                    if (start <= headNum && !BlockReady(start) && BlockReady(headNum))
-                    {
-                        ulong lo = start + 1;
-                        ulong hi = headNum;
-                        while (lo < hi)
-                        {
-                            ulong mid = lo + (hi - lo) / 2;
-                            if (BlockReady(mid)) hi = mid;
-                            else lo = mid + 1;
-                        }
-                        start = lo;
-                    }
+                    // During fast/snap sync before ancient history download is established, defer anchoring
+                    // rather than locking the start block at a temporary high tip.
+                    if (caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled))
+                        return;
+
+                    ulong start = FindReadyFloor(nextNum);
+                    if (start > headNum) return;
                     if (start != nextNum)
                     {
-                        _engine.SetStartBlockIfEmpty(start);
+                        eng.SetStartBlockIfEmpty(start);
                         nextNum = start;
                     }
                 }
+                else
+                {
+                    // If pruning permanently moved past nextNum on a non-empty index, restart from the retained floor
+                    // instead of stalling forever on the pruned gap. Transient misses above retainedFloor still retry.
+                    if (nextNum < retainedFloor && retainedFloor <= headNum && !BlockReady(nextNum))
+                    {
+                        ulong restartAt = FindReadyFloor(retainedFloor);
+                        if (restartAt <= headNum)
+                        {
+                            eng.ResetToStart(restartAt);
+                            nextNum = restartAt;
+                            dirty = true;
+                        }
+                    }
+                }
+
                 for (ulong n = nextNum; n <= headNum; n++)
                 {
+                    if (_shutdownCts.IsCancellationRequested) break;
                     Block? block = _blockFinder.FindBlock(n);
                     if (block is null) break;
-                    _blockchainBridge.RecoverTxSenders(block);
                     TxReceipt[] receipts = block.Transactions.Length == 0 ? [] : _receiptFinder.Get(block);
                     // Require complete receipts before committing so log queries never silently miss entries.
                     if (block.Transactions.Length > 0 && (receipts is null || receipts.Length != block.Transactions.Length)) break;
@@ -201,16 +388,17 @@ internal sealed class Mip16IndexService : IDisposable
                     byte[] bhash = blockHash.Bytes.ToArray();
                     byte[] phash = block.Header.ParentHash?.Bytes.ToArray() ?? new byte[32];
                     byte[] miner = block.Header.Beneficiary?.Bytes.ToArray() ?? new byte[20];
-                    _engine.PushBlock(new Mip16Index.BlockEvent(n, bhash, phash, miner, block.Header.Timestamp, tracedOk, (uint)block.Transactions.Length, posts));
+                    eng.PushBlock(new Mip16Index.BlockEvent(n, bhash, phash, miner, block.Header.Timestamp, tracedOk, (uint)block.Transactions.Length, posts));
                     dirty = true;
                 }
             }
-            if (dirty) _engine.MarkClean();
+            if (dirty) eng.MarkClean();
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ResourceNotFoundException or InvalidOperationException or ObjectDisposedException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ResourceNotFoundException or InvalidOperationException or ObjectDisposedException or OperationCanceledException)
         {
             // Retry on next timer tick if head moved or files raced mid-sync.
-            if (_logger.IsWarn) _logger.Warn($"MIP-16 index sync deferred; will retry: {e.Message}");
+            if (!_shutdownCts.IsCancellationRequested && _logger.IsWarn)
+                _logger.Warn($"MIP-16 index sync deferred; will retry: {e.Message}");
         }
         finally
         {
@@ -226,7 +414,7 @@ internal sealed class Mip16IndexService : IDisposable
         {
             Transaction tx = block.Transactions[i];
             TxReceipt? rc = i < receipts.Length ? receipts[i] : null;
-            Address? sender = tx.SenderAddress ?? rc?.Sender ?? _blockchainBridge.RecoverTxSender(tx, !spec.ValidateChainId);
+            Address? sender = tx.SenderAddress ?? rc?.Sender ?? _recoverTxSender(tx, !spec.ValidateChainId);
             if (sender is not null)
             {
                 posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, sender.Bytes), (uint)i));
@@ -277,15 +465,23 @@ internal sealed class Mip16IndexService : IDisposable
             }
         }
 
+        Hash256? expectedHash = block.Hash ?? block.Header.Hash;
         tracedOk = block.Transactions.Length == 0;
-        if (_traceSource is not null && block.Transactions.Length > 0)
+        if (_traceSource is not null && block.Transactions.Length > 0 && expectedHash is not null)
         {
+            int tracePostStart = posts.Count;
             try
             {
                 QueryTraceFilter all = new(null, null, null, IncludeReverted: true, TransfersOnly: false, SelectedFields: null);
                 int frameCount = 0;
-                foreach ((_, List<QueryFrame> frames) in _traceSource.ReadFrames((ulong)block.Number, (ulong)block.Number, false, all, CancellationToken.None))
+                bool hashMismatch = false;
+                foreach ((BlockHeader traceHeader, List<QueryFrame> frames) in _traceSource.ReadFrames((ulong)block.Number, (ulong)block.Number, false, all, _shutdownCts.Token))
                 {
+                    if (traceHeader.Hash != expectedHash)
+                    {
+                        hashMismatch = true;
+                        break;
+                    }
                     frameCount += frames.Count;
                     foreach (QueryFrame f in frames)
                     {
@@ -318,10 +514,20 @@ internal sealed class Mip16IndexService : IDisposable
                         }
                     }
                 }
-                tracedOk = frameCount > 0;
+                if (hashMismatch)
+                {
+                    posts.RemoveRange(tracePostStart, posts.Count - tracePostStart);
+                    tracedOk = false;
+                }
+                else
+                {
+                    tracedOk = frameCount > 0;
+                }
             }
             catch (Exception e) when (e is ResourceNotFoundException or TraceDataLimitExceededException or QueryBudgetExceededException or OperationCanceledException)
             {
+                posts.RemoveRange(tracePostStart, posts.Count - tracePostStart);
+                tracedOk = false;
                 // Stored traces may not cover every block, or a slow legacy replay may exceed its timeout/buffer.
                 if (_logger.IsDebug) _logger.Debug($"MIP-16 trace indexing skipped for block {block.Number}: {e.Message}");
             }
@@ -356,7 +562,7 @@ internal sealed class Mip16IndexService : IDisposable
         return outArr;
     }
 
-    public static Mip16Index.ClausePlan BuildTxPlan(QueryRequest r)
+    internal static Mip16Index.ClausePlan BuildTxPlan(QueryRequest r)
     {
         byte[][]? froms = AddressBytes(r, "from");
         byte[][]? tos = AddressBytes(r, "to");
@@ -364,7 +570,7 @@ internal sealed class Mip16IndexService : IDisposable
         return (flags, allTraced) => Mip16Index.BuildTxClauses(flags, allTraced, froms, tos, sels);
     }
 
-    public static Mip16Index.ClausePlan BuildLogPlan(QueryRequest r)
+    internal static Mip16Index.ClausePlan BuildLogPlan(QueryRequest r)
     {
         byte[][]? addrs = AddressBytes(r, "address");
         byte[][][]? topics = null;
@@ -394,7 +600,7 @@ internal sealed class Mip16IndexService : IDisposable
         _ => null,
     };
 
-    public static Mip16Index.ClausePlan BuildFramePlan(QueryRequest r, bool transfersOnly)
+    internal static Mip16Index.ClausePlan BuildFramePlan(QueryRequest r, bool transfersOnly)
     {
         byte[][]? froms = AddressBytes(r, "from");
         byte[][]? tos = AddressBytes(r, "to");
@@ -402,9 +608,31 @@ internal sealed class Mip16IndexService : IDisposable
         return (flags, _) => Mip16Index.BuildFrameClauses(flags, transfersOnly, froms, tos, sels);
     }
 
+    public async Task StopAsync()
+    {
+        try { await _shutdownCts.CancelAsync(); }
+        catch (ObjectDisposedException) { }
+        if (_backgroundTask is not null)
+        {
+            try { await _backgroundTask; }
+            catch (OperationCanceledException) { }
+        }
+    }
+
     public void Dispose()
     {
-        _timer?.Dispose();
-        _engine.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _shutdownCts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        if (_backgroundTask is not null)
+        {
+            try { _backgroundTask.GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { }
+        }
+        lock (_syncLock)
+        {
+            Interlocked.Exchange(ref _engine, null)?.Dispose();
+        }
+        _shutdownCts.Dispose();
     }
 }

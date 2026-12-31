@@ -509,7 +509,7 @@ internal static unsafe partial class Mip16Index
                 for (int i = 0; i < froms.Count; i++) cl[i] = HashTagAddr(TagTxFrom, froms[i]);
                 clauses.Add(cl);
             }
-            if (tos is { Count: > 0 } && sels is { Count: > 0 } && tos.Count * sels.Count <= 32)
+            if (tos is { Count: > 0 } && sels is { Count: > 0 } && (long)tos.Count * sels.Count <= 32L)
             {
                 ulong[] cl = new ulong[tos.Count * sels.Count];
                 int k = 0;
@@ -554,7 +554,7 @@ internal static unsafe partial class Mip16Index
             return clauses.Count == 0 ? null : clauses;
         }
         IReadOnlyList<byte[]>? t0s = topics is { Count: >= 1 } && topics[0] is { Count: > 0 } ? topics[0] : null;
-        if (addrs is { Count: > 0 } && t0s is not null && addrs.Count * t0s.Count <= 32)
+        if (addrs is { Count: > 0 } && t0s is not null && (long)addrs.Count * t0s.Count <= 32L)
         {
             ulong[] cl = new ulong[addrs.Count * t0s.Count];
             int k = 0;
@@ -584,7 +584,7 @@ internal static unsafe partial class Mip16Index
             {
                 IReadOnlyList<byte[]>? tis = topics[tp];
                 if (tis is not { Count: > 0 }) continue;
-                if (t0s is not null && (tp == 1 || tp == 2) && t0s.Count * tis.Count <= 32)
+                if (t0s is not null && (tp == 1 || tp == 2) && (long)t0s.Count * tis.Count <= 32L)
                 {
                     byte tag = tp == 1 ? TagLogT0T1 : TagLogT0T2;
                     ulong[] cl = new ulong[t0s.Count * tis.Count];
@@ -2122,22 +2122,36 @@ internal static unsafe partial class Mip16Index
                 uint flags = dirView.ReadU32(28);
                 if ((flags & ~HistKnownFlags) != 0) throw new IOException($"{name}.dir: unknown flags 0x{flags:x}");
                 ulong totalKeys = dirView.ReadU64(32);
-                long txCumOff = (long)dirView.ReadU64(40);
-                long bucketsOff = (long)dirView.ReadU64(48);
-                long slotsOff = (long)dirView.ReadU64(56);
+                ulong txCumOffU = dirView.ReadU64(40);
+                ulong bucketsOffU = dirView.ReadU64(48);
+                ulong slotsOffU = dirView.ReadU64(56);
                 byte[] hiHash = new byte[32];
                 dirView.CopyTo(64, hiHash);
-                long tracedBitsOff = (long)dirView.ReadU64(96);
-                long tracedBitsLen = (long)dirView.ReadU64(104);
+                ulong tracedBitsOffU = dirView.ReadU64(96);
+                ulong tracedBitsLenU = dirView.ReadU64(104);
 
                 long bodyEnd = dirView.Length - 8;
-                ulong nBlksU64 = hiBlock - loBlock + 1;
-                if (totalKeys > uint.MaxValue || nBlksU64 > (ulong)(bodyEnd / 4)) throw new IOException($"{name}.dir: bounds overflow");
-                int nBlks = (int)nBlksU64;
-                if (txCumOff < HistHdrLen || txCumOff + (long)(nBlks + 1) * 4 > bodyEnd ||
-                    tracedBitsLen < (nBlks + 7) / 8 || tracedBitsOff + tracedBitsLen > bodyEnd ||
-                    bucketsOff + (long)(NumBuckets + 1) * 8 > bodyEnd || slotsOff + (long)totalKeys * 8 > bodyEnd)
+                ulong bodyEndU = (ulong)bodyEnd;
+                ulong blockSpan = hiBlock - loBlock;
+                ulong maxBlockSpan = (ulong)Math.Min(bodyEnd / 4, int.MaxValue - 8);
+                if (totalKeys > uint.MaxValue || blockSpan >= maxBlockSpan)
+                    throw new IOException($"{name}.dir: bounds overflow");
+                int nBlks = (int)(blockSpan + 1);
+                ulong txCumBytes = (ulong)(nBlks + 1) * 4UL;
+                ulong minTracedBytes = (ulong)((nBlks + 7) / 8);
+                ulong bucketsBytes = (ulong)(NumBuckets + 1) * 8UL;
+                ulong slotsBytes = totalKeys * 8UL;
+                if (txCumOffU < (ulong)HistHdrLen || txCumOffU > bodyEndU || txCumBytes > bodyEndU - txCumOffU ||
+                    tracedBitsOffU < (ulong)HistHdrLen || tracedBitsOffU > bodyEndU || tracedBitsLenU < minTracedBytes || tracedBitsLenU > bodyEndU - tracedBitsOffU ||
+                    bucketsOffU < (ulong)HistHdrLen || bucketsOffU > bodyEndU || bucketsBytes > bodyEndU - bucketsOffU ||
+                    slotsOffU < (ulong)HistHdrLen || slotsOffU > bodyEndU || slotsBytes > bodyEndU - slotsOffU)
                     throw new IOException($"{name}.dir: truncated section bounds");
+
+                long txCumOff = (long)txCumOffU;
+                long bucketsOff = (long)bucketsOffU;
+                long slotsOff = (long)slotsOffU;
+                long tracedBitsOff = (long)tracedBitsOffU;
+                long tracedBitsLen = (long)tracedBitsLenU;
 
                 arenaView = MappedView.OpenReadOnly(arenaPath, MadvRandom);
                 if (arenaView.Length < 8) throw new IOException($"{name}.arena: truncated");
@@ -3536,6 +3550,10 @@ internal static unsafe partial class Mip16Index
         public const ulong DefaultMaxSegTxs = uint.MaxValue;
         public const int DefaultCompactFanin = 4;
 
+        private const int ReadLockTimeoutMs = 25;
+
+        // Lock ordering: always acquire _writeGate before _rw; readers only acquire _rw.
+        private readonly Lock _writeGate = new();
         private readonly ReaderWriterLockSlim _rw = new();
         private readonly string _dir;
         private ulong _startBlock;
@@ -3605,14 +3623,29 @@ internal static unsafe partial class Mip16Index
             if (!Manifest.TryLoad(dir, out Manifest m)) return defaultStart;
             if (m.SegGens.Length > 0)
             {
-                using HistorySegment s = HistorySegment.Open(dir, m.SegGens[0], false, false);
-                return s.LoBlock;
+                string name = SegName(m.SegGens[0]);
+                string dirPath = Path.Combine(dir, name + ".dir");
+                Span<byte> hdr = stackalloc byte[24];
+                using (FileStream fs = File.OpenRead(dirPath))
+                {
+                    if (fs.ReadAtLeast(hdr, hdr.Length, throwOnEndOfStream: false) < hdr.Length)
+                        throw new IOException($"{name}.dir: truncated");
+                }
+                if (!hdr[..8].SequenceEqual(HistMagic))
+                    throw new IOException($"{name}.dir: bad HIST0003 magic");
+                ulong loBlock = BinaryPrimitives.ReadUInt64LittleEndian(hdr[8..16]);
+                ulong hiBlock = BinaryPrimitives.ReadUInt64LittleEndian(hdr[16..24]);
+                if (hiBlock < loBlock)
+                    throw new IOException($"{name}.dir: bad block range");
+                return loBlock;
             }
             if (m.LiveGen > 0)
             {
-                byte[] raw = File.ReadAllBytes(LiveLogPath(dir, m.LiveGen));
-                if (raw.Length >= WalHeaderLen && raw.AsSpan(0, 8).SequenceEqual(WalMagic))
-                    return BinaryPrimitives.ReadUInt64LittleEndian(raw.AsSpan(8, 8));
+                Span<byte> hdr = stackalloc byte[WalHeaderLen];
+                using FileStream fs = File.OpenRead(LiveLogPath(dir, m.LiveGen));
+                if (fs.ReadAtLeast(hdr, hdr.Length, throwOnEndOfStream: false) >= WalHeaderLen &&
+                    hdr[..8].SequenceEqual(WalMagic))
+                    return BinaryPrimitives.ReadUInt64LittleEndian(hdr[8..16]);
             }
             return defaultStart;
         }
@@ -3701,18 +3734,21 @@ internal static unsafe partial class Mip16Index
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                _liveFile?.Dispose();
-                _liveFile = null;
-                foreach (HistorySegment s in _segs) s.Dispose();
-                _segs.Clear();
-                _lock?.Dispose();
-                _lock = null;
+                _rw.EnterWriteLock();
+                try
+                {
+                    _liveFile?.Dispose();
+                    _liveFile = null;
+                    foreach (HistorySegment s in _segs) s.Dispose();
+                    _segs.Clear();
+                    _lock?.Dispose();
+                    _lock = null;
+                }
+                finally { _rw.ExitWriteLock(); }
+                _rw.Dispose();
             }
-            finally { _rw.ExitWriteLock(); }
-            _rw.Dispose();
         }
 
         public void MarkClean() { }
@@ -3720,6 +3756,16 @@ internal static unsafe partial class Mip16Index
         public int SegmentCount { get { _rw.EnterReadLock(); try { return _segs.Count; } finally { _rw.ExitReadLock(); } } }
 
         public ulong LiveBaseBlock { get { _rw.EnterReadLock(); try { return SegNextLoLocked(); } finally { _rw.ExitReadLock(); } } }
+
+        public bool HasUnanchoredHashlessSnapshot
+        {
+            get
+            {
+                _rw.EnterReadLock();
+                try { return TryHashlessBoundaryLocked(out ulong hb) && HashlessAnchorHashLocked(hb) is null; }
+                finally { _rw.ExitReadLock(); }
+            }
+        }
 
         public (ulong lo, ulong hi)? IndexedRange()
         {
@@ -3733,13 +3779,34 @@ internal static unsafe partial class Mip16Index
 
         public void SetStartBlockIfEmpty(ulong start)
         {
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                if (_segs.Count == 0 && _live.Count == 0 && start > _startBlock)
-                    _startBlock = start;
+                _rw.EnterWriteLock();
+                try
+                {
+                    if (_segs.Count == 0 && _live.Count == 0 && start > _startBlock)
+                        _startBlock = start;
+                }
+                finally { _rw.ExitWriteLock(); }
             }
-            finally { _rw.ExitWriteLock(); }
+        }
+
+        public void ResetToStart(ulong newStart)
+        {
+            lock (_writeGate)
+            {
+                _rw.EnterWriteLock();
+                try
+                {
+                    RequireWritableLocked();
+                    FlushDirtyDirLocked();
+                    RollbackToLocked(0, false);
+                    _anchor = null;
+                    ClearAnchor(_dir);
+                    _startBlock = newStart;
+                }
+                finally { _rw.ExitWriteLock(); }
+            }
         }
 
         public void VerifyIntegrity()
@@ -3760,7 +3827,11 @@ internal static unsafe partial class Mip16Index
             finally { _rw.ExitReadLock(); }
         }
 
-        private void RequireWritableLocked() { if (_lock is null) throw new IOException("cannot mutate read-only Engine"); }
+        private void RequireWritableLocked()
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            if (_lock is null) throw new IOException("cannot mutate read-only Engine");
+        }
         private ulong SegNextLoLocked() => _segs.Count == 0 ? _startBlock : _segs[^1].HiBlock + 1;
 
         private bool TrySyncedHiLocked(out ulong hi)
@@ -3891,76 +3962,107 @@ internal static unsafe partial class Mip16Index
         public void PushBlock(BlockEvent ev)
         {
             TipBlock tb = TipBlock.FromEvent(ev);
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                RequireWritableLocked();
-                FlushDirtyDirLocked();
-                HealTornLiveLocked();
-                ulong expect = NextBlockLocked();
-                if (tb.Ref.Number != expect) throw new IOException($"expected block {expect}, got {tb.Ref.Number}");
-                byte[]? expParent = ExpectedParentHashLocked(tb.Ref.Number);
-                if (expParent is not null && !tb.Ref.ParentHash.AsSpan().SequenceEqual(expParent))
-                    throw new IOException($"parent hash mismatch at block {tb.Ref.Number}");
+                int sealN = 0;
+                _rw.EnterWriteLock();
+                try
+                {
+                    RequireWritableLocked();
+                    FlushDirtyDirLocked();
+                    HealTornLiveLocked();
+                    ulong expect = NextBlockLocked();
+                    if (tb.Ref.Number != expect) throw new IOException($"expected block {expect}, got {tb.Ref.Number}");
+                    if (TryHashlessBoundaryLocked(out ulong hb) && tb.Ref.Number == hb + 1 && HashlessAnchorHashLocked(hb) is null)
+                        throw new IOException($"cannot extend unanchored hashless snapshot at block {hb} without anchor.json");
+                    byte[]? expParent = ExpectedParentHashLocked(tb.Ref.Number);
+                    if (expParent is not null && !tb.Ref.ParentHash.AsSpan().SequenceEqual(expParent))
+                        throw new IOException($"parent hash mismatch at block {tb.Ref.Number}");
 
-                if (_liveGen == 0)
-                {
-                    ulong newLg = _nextGen;
-                    ulong ng = newLg + 1;
-                    (FileStream f, long len) = WriteNewLiveLog(_dir, newLg, SegNextLoLocked(), [tb], 0, 1, "live.write");
-                    PublishManifestLocked(ng, newLg, SegIdsLocked(), [],
-                        () => { SetLiveStateLocked(ng, newLg, f, len); _live.PushRam(tb); },
-                        () => { f.Dispose(); RemoveGen(_dir, new GenRef(true, newLg)); });
-                }
-                else
-                {
-                    ByteBuf rec = new(WalBlockHdrLen + tb.Postings.Length * 8 + 4);
-                    EncodeLiveRecord(tb, rec);
-                    long oldLen = _liveLen;
-                    long newLen = oldLen + rec.Len;
-                    try
+                    if (_liveGen == 0)
                     {
-                        CheckFailPoint("live.write");
-                        _liveFile!.Seek(oldLen, SeekOrigin.Begin);
-                        _liveFile.Write(rec.A, 0, rec.Len);
-                        CheckFailPoint("live.sync");
-                        _liveFile.Flush(true);
+                        ulong newLg = _nextGen;
+                        ulong ng = newLg + 1;
+                        (FileStream f, long len) = WriteNewLiveLog(_dir, newLg, SegNextLoLocked(), [tb], 0, 1, "live.write");
+                        PublishManifestLocked(ng, newLg, SegIdsLocked(), [],
+                            () => { SetLiveStateLocked(ng, newLg, f, len); _live.PushRam(tb); },
+                            () => { f.Dispose(); RemoveGen(_dir, new GenRef(true, newLg)); });
                     }
-                    catch
+                    else
                     {
-                        _liveTailTorn = true;
-                        throw;
+                        ByteBuf rec = new(WalBlockHdrLen + tb.Postings.Length * 8 + 4);
+                        EncodeLiveRecord(tb, rec);
+                        long oldLen = _liveLen;
+                        long newLen = oldLen + rec.Len;
+                        try
+                        {
+                            CheckFailPoint("live.write");
+                            _liveFile!.Seek(oldLen, SeekOrigin.Begin);
+                            _liveFile.Write(rec.A, 0, rec.Len);
+                            CheckFailPoint("live.sync");
+                            _liveFile.Flush(true);
+                        }
+                        catch
+                        {
+                            _liveTailTorn = true;
+                            throw;
+                        }
+                        _liveLen = newLen;
+                        _live.PushRam(tb);
                     }
-                    _liveLen = newLen;
-                    _live.PushRam(tb);
-                }
 
-                if (_sealBlocks > 0 && _live.Count >= _sealBlocks + _unfinalizedWindow)
+                    if (_sealBlocks > 0 && _live.Count >= _sealBlocks + _unfinalizedWindow)
+                        sealN = _live.Count - _unfinalizedWindow;
+                }
+                finally { _rw.ExitWriteLock(); }
+
+                if (sealN > 0)
                 {
-                    SealPrefixLocked(_live.Count - _unfinalizedWindow);
-                    CompactLocked();
+                    SealPrefixUnderWriteGate(sealN);
+                    CompactUnderWriteGate();
                 }
             }
-            finally { _rw.ExitWriteLock(); }
         }
 
         public void FlushSealed()
         {
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                RequireWritableLocked();
-                FlushDirtyDirLocked();
-                if (!_live.IsEmpty) SealPrefixLocked(_live.Count);
-                CompactLocked();
+                int sealN;
+                _rw.EnterWriteLock();
+                try
+                {
+                    RequireWritableLocked();
+                    FlushDirtyDirLocked();
+                    sealN = _live.Count;
+                }
+                finally { _rw.ExitWriteLock(); }
+
+                if (sealN > 0) SealPrefixUnderWriteGate(sealN);
+                CompactUnderWriteGate();
             }
-            finally { _rw.ExitWriteLock(); }
         }
 
-        private void SealPrefixLocked(int totalN)
+        private void SealPrefixUnderWriteGate(int totalN)
         {
-            if (totalN <= 0 || totalN > _live.Count) return;
-            ulong ng = _nextGen;
+            List<TipBlock> snapshot;
+            List<TipBlock> tail;
+            ulong ng;
+            ulong oldLg;
+            ulong[] existingSegIds;
+            _rw.EnterReadLock();
+            try
+            {
+                if (totalN <= 0 || totalN > _live.Count) return;
+                ng = _nextGen;
+                oldLg = _liveGen;
+                existingSegIds = SegIdsLocked();
+                snapshot = _live.Blocks.GetRange(0, totalN);
+                tail = _live.Count > totalN ? _live.Blocks.GetRange(totalN, _live.Count - totalN) : [];
+            }
+            finally { _rw.ExitReadLock(); }
+
+            // Build sealed segments and replacement tail WAL outside _rw so RPC readers are never stalled.
             List<HistorySegment> built = [];
             void CleanupBuilt()
             {
@@ -3975,81 +4077,107 @@ internal static unsafe partial class Mip16Index
                     ulong txSum = 0;
                     while (end < totalN)
                     {
-                        ulong tc = _live.Blocks[end].TxCount;
+                        ulong tc = snapshot[end].TxCount;
                         if (end > pos && txSum + tc > _maxSegTxs) break;
                         txSum += tc;
                         end++;
                     }
                     ulong segId = ng++;
-                    built.Add(BuildSegmentFromBlocks(_dir, segId, _live.Blocks, pos, end - pos, _writeBlk));
+                    built.Add(BuildSegmentFromBlocks(_dir, segId, snapshot, pos, end - pos, _writeBlk));
                     pos = end;
                 }
             }
             catch { CleanupBuilt(); throw; }
 
-            ulong oldLg = _liveGen;
             ulong newLg = 0;
             FileStream? newFile = null;
             long newLen = 0;
-            if (_live.Count > totalN)
+            if (tail.Count > 0)
             {
                 newLg = ng++;
                 try
                 {
-                    (newFile, newLen) = WriteNewLiveLog(_dir, newLg, built[^1].HiBlock + 1, _live.Blocks, totalN, _live.Count - totalN, "live.seal.write");
+                    (newFile, newLen) = WriteNewLiveLog(_dir, newLg, built[^1].HiBlock + 1, tail, 0, tail.Count, "live.seal.write");
                 }
                 catch { CleanupBuilt(); throw; }
             }
-            ulong[] nextSegGens = new ulong[_segs.Count + built.Count];
-            for (int i = 0; i < _segs.Count; i++) nextSegGens[i] = _segs[i].Id;
-            for (int i = 0; i < built.Count; i++) nextSegGens[_segs.Count + i] = built[i].Id;
+            ulong[] nextSegGens = new ulong[existingSegIds.Length + built.Count];
+            existingSegIds.CopyTo(nextSegGens, 0);
+            for (int i = 0; i < built.Count; i++) nextSegGens[existingSegIds.Length + i] = built[i].Id;
             List<GenRef> obs = oldLg > 0 ? [new GenRef(true, oldLg)] : [];
-            PublishManifestLocked(ng, newLg, nextSegGens, obs,
-                () => { SetLiveStateLocked(ng, newLg, newFile, newLen); _segs.AddRange(built); _live.PopFrontN(totalN); },
-                () => { newFile?.Dispose(); if (newLg > 0) RemoveGen(_dir, new GenRef(true, newLg)); CleanupBuilt(); });
+
+            _rw.EnterWriteLock();
+            try
+            {
+                PublishManifestLocked(ng, newLg, nextSegGens, obs,
+                    () => { SetLiveStateLocked(ng, newLg, newFile, newLen); _segs.AddRange(built); _live.PopFrontN(totalN); },
+                    () => { newFile?.Dispose(); if (newLg > 0) RemoveGen(_dir, new GenRef(true, newLg)); CleanupBuilt(); });
+            }
+            finally { _rw.ExitWriteLock(); }
         }
 
-        private void CompactLocked()
+        private void CompactUnderWriteGate()
         {
-            while (TryPickCompactGroup(_segs, _maxSegBytes, _maxSegTxs, _compactFanin, out int idx, out List<HistorySegment> group))
+            while (true)
             {
-                ulong mergedId = _nextGen;
+                int idx;
+                List<HistorySegment> group;
+                ulong mergedId;
+                _rw.EnterReadLock();
+                try
+                {
+                    if (!TryPickCompactGroup(_segs, _maxSegBytes, _maxSegTxs, _compactFanin, out idx, out group))
+                        return;
+                    mergedId = _nextGen;
+                }
+                finally { _rw.ExitReadLock(); }
+
+                // Merge segments outside _rw so RPC readers can query concurrently while _writeGate protects _segs.
                 ulong ng = mergedId + 1;
                 HistorySegment merged = MergeSegments(_dir, mergedId, group);
                 int count = group.Count;
-                ulong[] nextSegGens = new ulong[_segs.Count - count + 1];
-                for (int i = 0; i < idx; i++) nextSegGens[i] = _segs[i].Id;
-                nextSegGens[idx] = mergedId;
-                for (int i = idx + count; i < _segs.Count; i++) nextSegGens[i - count + 1] = _segs[i].Id;
-                List<GenRef> obs = [with(count)];
-                foreach (HistorySegment s in group) obs.Add(new GenRef(false, s.Id));
-                PublishManifestLocked(ng, _liveGen, nextSegGens, obs,
-                    () =>
-                    {
-                        _nextGen = ng;
-                        _segs.RemoveRange(idx, count);
-                        _segs.Insert(idx, merged);
-                        foreach (HistorySegment s in group) s.Dispose();
-                    },
-                    () => { merged.Dispose(); HistorySegment.RemoveFiles(_dir, mergedId); });
+
+                _rw.EnterWriteLock();
+                try
+                {
+                    ulong[] nextSegGens = new ulong[_segs.Count - count + 1];
+                    for (int i = 0; i < idx; i++) nextSegGens[i] = _segs[i].Id;
+                    nextSegGens[idx] = mergedId;
+                    for (int i = idx + count; i < _segs.Count; i++) nextSegGens[i - count + 1] = _segs[i].Id;
+                    List<GenRef> obs = [with(count)];
+                    foreach (HistorySegment s in group) obs.Add(new GenRef(false, s.Id));
+                    PublishManifestLocked(ng, _liveGen, nextSegGens, obs,
+                        () =>
+                        {
+                            _nextGen = ng;
+                            _segs.RemoveRange(idx, count);
+                            _segs.Insert(idx, merged);
+                            foreach (HistorySegment s in group) s.Dispose();
+                        },
+                        () => { merged.Dispose(); HistorySegment.RemoveFiles(_dir, mergedId); });
+                }
+                finally { _rw.ExitWriteLock(); }
             }
         }
 
         public void RollbackTo(ulong keepBlock)
         {
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                RequireWritableLocked();
-                FlushDirtyDirLocked();
-                RollbackToLocked(keepBlock, keepBlock >= _startBlock);
-                if (_anchor is { } a && (!TryHashlessBoundaryLocked(out ulong hb) || hb != a.Block))
+                _rw.EnterWriteLock();
+                try
                 {
-                    _anchor = null;
-                    ClearAnchor(_dir);
+                    RequireWritableLocked();
+                    FlushDirtyDirLocked();
+                    RollbackToLocked(keepBlock, keepBlock >= _startBlock);
+                    if (_anchor is { } a && (!TryHashlessBoundaryLocked(out ulong hb) || hb != a.Block))
+                    {
+                        _anchor = null;
+                        ClearAnchor(_dir);
+                    }
                 }
+                finally { _rw.ExitWriteLock(); }
             }
-            finally { _rw.ExitWriteLock(); }
         }
 
         private void RollbackToLocked(ulong keepBlk, bool hasKeep)
@@ -4105,46 +4233,52 @@ internal static unsafe partial class Mip16Index
 
         public ulong Reconcile(ulong headNum, Func<ulong, byte[]?> getHash)
         {
-            _rw.EnterWriteLock();
-            try
+            lock (_writeGate)
             {
-                RequireWritableLocked();
-                FlushDirtyDirLocked();
-                if (!TrySyncedHiLocked(out ulong hi)) return _startBlock;
-                bool hasHb = TryHashlessBoundaryLocked(out ulong hb);
-                // A syncing node cannot establish a fork below the imported snapshot yet.
-                if (hasHb && headNum < hb) return NextBlockLocked();
-                if (headNum < _startBlock) { RollbackToLocked(0, false); _anchor = null; ClearAnchor(_dir); return _startBlock; }
-                ulong checkHi = Math.Min(hi, headNum);
-                if (!_live.IsEmpty && checkHi >= _live.LoBlock)
+                _rw.EnterWriteLock();
+                try
                 {
-                    ulong liveLo = _live.LoBlock;
-                    for (ulong b = checkHi; b >= liveLo; b--)
+                    RequireWritableLocked();
+                    FlushDirtyDirLocked();
+                    if (!TrySyncedHiLocked(out ulong hi)) return _startBlock;
+                    bool hasHb = TryHashlessBoundaryLocked(out ulong hb);
+                    // A syncing node cannot establish a fork below the imported snapshot yet.
+                    if (hasHb && headNum < hb) return NextBlockLocked();
+                    if (headNum < _startBlock) { RollbackToLocked(0, false); _anchor = null; ClearAnchor(_dir); return _startBlock; }
+                    ulong checkHi = Math.Min(hi, headNum);
+                    if (!_live.IsEmpty && checkHi >= _live.LoBlock)
                     {
-                        byte[] canon = getHash(b) ?? throw new IOException($"canonical hash unavailable at block {b}");
-                        if (canon.AsSpan().SequenceEqual(_live.GetBlock(b)!.Ref.Hash))
+                        ulong liveLo = _live.LoBlock;
+                        for (ulong b = checkHi; b >= liveLo; b--)
                         {
-                            if (b < hi) RollbackToLocked(b, true);
-                            HealAnchorLocked(hasHb, hb);
-                            return b + 1;
-                        }
-                        if (b == liveLo) break;
-                    }
-                }
-                for (int i = _segs.Count - 1; i >= 0; i--)
-                {
-                    HistorySegment seg = _segs[i];
-                    if (seg.LoBlock > checkHi) continue;
-                    ulong top = Math.Min(checkHi, seg.HiBlock);
-                    if (IsZero32(seg.HiHash))
-                    {
-                        if (hasHb && hb == seg.HiBlock && checkHi >= seg.HiBlock)
-                        {
-                            ulong b = seg.HiBlock;
                             byte[] canon = getHash(b) ?? throw new IOException($"canonical hash unavailable at block {b}");
-                            byte[]? exp = HashlessAnchorHashLocked(b);
-                            if (exp is not null)
+                            if (canon.AsSpan().SequenceEqual(_live.GetBlock(b)!.Ref.Hash))
                             {
+                                if (b < hi) RollbackToLocked(b, true);
+                                HealAnchorLocked(hasHb, hb);
+                                return b + 1;
+                            }
+                            if (b == liveLo) break;
+                        }
+                    }
+                    for (int i = _segs.Count - 1; i >= 0; i--)
+                    {
+                        HistorySegment seg = _segs[i];
+                        if (seg.LoBlock > checkHi) continue;
+                        ulong top = Math.Min(checkHi, seg.HiBlock);
+                        if (IsZero32(seg.HiHash))
+                        {
+                            if (hasHb && hb == seg.HiBlock && checkHi >= seg.HiBlock)
+                            {
+                                ulong b = seg.HiBlock;
+                                byte[]? exp = HashlessAnchorHashLocked(b);
+                                if (exp is null)
+                                {
+                                    // Never mint an anchor from local canonical hashes alone; keep uncertified
+                                    // until an external anchor.json pins the hashless snapshot boundary.
+                                    return NextBlockLocked();
+                                }
+                                byte[] canon = getHash(b) ?? throw new IOException($"canonical hash unavailable at block {b}");
                                 if (canon.AsSpan().SequenceEqual(exp))
                                 {
                                     if (_anchor is not { } cur || cur.Block != b || !cur.Hash.AsSpan().SequenceEqual(exp))
@@ -4156,49 +4290,50 @@ internal static unsafe partial class Mip16Index
                                     return b + 1;
                                 }
                             }
-                            else
+                            break;
+                        }
+                        if (top == seg.HiBlock)
+                        {
+                            byte[] canon = getHash(top) ?? throw new IOException($"canonical hash unavailable at block {top}");
+                            if (canon.AsSpan().SequenceEqual(seg.HiHash))
                             {
-                                SaveAnchor(_dir, b, canon);
-                                _anchor = new Anchor(b, [.. canon]);
-                                return b + 1;
+                                if (top < hi) RollbackToLocked(top, true);
+                                HealAnchorLocked(hasHb, hb);
+                                return top + 1;
                             }
                         }
-                        break;
-                    }
-                    if (top == seg.HiBlock)
-                    {
-                        byte[] canon = getHash(top) ?? throw new IOException($"canonical hash unavailable at block {top}");
-                        if (canon.AsSpan().SequenceEqual(seg.HiHash))
+                        else if (seg.BlockRefAt(top) is { } br)
                         {
-                            if (top < hi) RollbackToLocked(top, true);
-                            HealAnchorLocked(hasHb, hb);
-                            return top + 1;
+                            byte[] canon = getHash(top) ?? throw new IOException($"canonical hash unavailable at block {top}");
+                            if (canon.AsSpan().SequenceEqual(br.Hash))
+                            {
+                                // Head temporarily lies inside a sealed segment whose canonical hash still matches;
+                                // preserve the sealed history instead of dropping and rebuilding it.
+                                HealAnchorLocked(hasHb, hb);
+                                return NextBlockLocked();
+                            }
                         }
                     }
-                    else if (seg.BlockRefAt(top) is { } br)
-                    {
-                        byte[] canon = getHash(top) ?? throw new IOException($"canonical hash unavailable at block {top}");
-                        if (canon.AsSpan().SequenceEqual(br.Hash))
-                        {
-                            bool hasKeep = seg.LoBlock > _startBlock;
-                            RollbackToLocked(hasKeep ? seg.LoBlock - 1 : 0, hasKeep);
-                            bool newHasHb = TryHashlessBoundaryLocked(out ulong newHb);
-                            HealAnchorLocked(newHasHb, newHb);
-                            return NextBlockLocked();
-                        }
-                    }
+                    RollbackToLocked(0, false);
+                    _anchor = null;
+                    ClearAnchor(_dir);
+                    return _startBlock;
                 }
-                RollbackToLocked(0, false);
-                _anchor = null;
-                ClearAnchor(_dir);
-                return _startBlock;
+                finally { _rw.ExitWriteLock(); }
             }
-            finally { _rw.ExitWriteLock(); }
         }
 
         public bool CoversRange(ulong lo, ulong hi, bool needTraces, Func<ulong, byte[]?> getHash)
         {
-            _rw.EnterReadLock();
+            if (Volatile.Read(ref _disposed) != 0) return false;
+            try
+            {
+                if (!_rw.TryEnterReadLock(ReadLockTimeoutMs)) return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
             try { return CoversRangeLocked(lo, hi, needTraces, getHash); }
             finally { _rw.ExitReadLock(); }
         }
@@ -4275,7 +4410,17 @@ internal static unsafe partial class Mip16Index
             ClausePlan plan, ulong fromBlock, ulong toBlock, bool desc, bool needTraces, int maxBlocks,
             Func<ulong, byte[]?> getHash, out List<BlockTx> candidates, out ulong lastBlock, out bool hasMore)
         {
-            _rw.EnterReadLock();
+            if (Volatile.Read(ref _disposed) != 0)
+                return FailBatch(out candidates, out lastBlock, out hasMore);
+            try
+            {
+                if (!_rw.TryEnterReadLock(ReadLockTimeoutMs))
+                    return FailBatch(out candidates, out lastBlock, out hasMore);
+            }
+            catch (ObjectDisposedException)
+            {
+                return FailBatch(out candidates, out lastBlock, out hasMore);
+            }
             try
             {
                 if (!CoversRangeLocked(fromBlock, toBlock, needTraces, getHash))
