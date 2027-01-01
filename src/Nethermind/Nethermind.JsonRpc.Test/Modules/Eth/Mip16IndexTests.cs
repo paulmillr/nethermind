@@ -2482,4 +2482,165 @@ public class Mip16IndexTests
             if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
         }
     }
+
+    [Test]
+    public async Task Mip16IndexService_LaggingHeadDefersBackfillUntilHeadReachesIndexedTip()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 6; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong fullHead = (ulong)chain.BlockTree.Head!.Number;
+        ulong laggingHead = firstTxBlk + 1; // e.g. restored by LoadStartBlock below the preserved suffix
+        ulong holeBlock = laggingHead + 1;  // missing receipt right above the lagging head
+        ulong suffixStart = firstTxBlk + 4; // preserved suffix [suffixStart..fullHead]
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-laggingbackfill-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // Seed an existing suffix index [suffixStart..fullHead].
+            using (Mip16IndexService seed = new(dir, chain.BlockFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.Engine.SetStartBlockIfEmpty(suffixStart);
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((suffixStart, fullHead)));
+            }
+
+            // Reopen while Head is restored at laggingHead (< suffixStart), with 1..laggingHead readable
+            // and a receipt hole at holeBlock (laggingHead + 1).
+            ulong visibleHead = laggingHead;
+            bool holePresent = true;
+            IBlockFinder dynamicHeadFinder = Substitute.For<IBlockFinder>();
+            dynamicHeadFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(visibleHead));
+            dynamicHeadFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= visibleHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            dynamicHeadFinder.FindHeader(Arg.Any<ulong>(), Arg.Any<BlockTreeLookupOptions>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead ? chain.BlockFinder.FindHeader(ci.ArgAt<ulong>(0), ci.ArgAt<BlockTreeLookupOptions>(1)) : null);
+            dynamicHeadFinder.FindHeader(Arg.Any<Hash256>(), Arg.Any<BlockTreeLookupOptions>(), Arg.Any<ulong?>()).Returns(ci => chain.BlockFinder.FindHeader(ci.ArgAt<Hash256>(0), ci.ArgAt<BlockTreeLookupOptions>(1), ci.ArgAt<ulong?>(2)));
+            dynamicHeadFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= visibleHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+            dynamicHeadFinder.FindBlock(Arg.Any<ulong>(), Arg.Any<BlockTreeLookupOptions>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead ? chain.BlockFinder.FindBlock(ci.ArgAt<ulong>(0), ci.ArgAt<BlockTreeLookupOptions>(1)) : null);
+            dynamicHeadFinder.HasBlock(Arg.Any<ulong>(), Arg.Any<Hash256>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead && chain.BlockFinder.HasBlock(ci.ArgAt<ulong>(0), ci.ArgAt<Hash256>(1)));
+
+            IReceiptFinder holeReceipts = Substitute.For<IReceiptFinder>();
+            holeReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+                holePresent && (ulong)ci.Arg<Block>().Number == holeBlock ? [] : fullReceipts.Get(ci.Arg<Block>()));
+
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(_ => new EthCapabilities(
+                new ChainHead(visibleHead, chain.BlockFinder.FindHeader(visibleHead)!.Hash!),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 0UL)));
+
+            using Mip16IndexService reopened = new(
+                dir, dynamicHeadFinder, chain.Bridge, holeReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps);
+
+            // While head lags behind fullHead, backfill must be deferred and [suffixStart..fullHead] preserved.
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, fullHead)));
+
+            // Once head reaches fullHead, CanBackfillRange sees the receipt hole at holeBlock and still preserves the suffix.
+            visibleHead = fullHead;
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, fullHead)));
+
+            // When the hole is filled and head is at fullHead, backfill cleanly resets to [1..fullHead].
+            holePresent = false;
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, fullHead)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_TailRecoveryKeepsPrefixUntilTailHasReadableNonEmptyBlock()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        // Add 4 nonempty blocks: [firstTxBlk .. firstTxBlk + 3]
+        for (int b = 0; b < 4; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        // Add an empty block after the gap.
+        await chain.AddBlock();
+        ulong emptyHead = (ulong)chain.BlockTree.Head!.Number;
+        // Add a receipted nonempty block after the empty block.
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong receiptedHead = (ulong)chain.BlockTree.Head!.Number;
+        ulong prefixEnd = firstTxBlk + 1; // indexed prefix [1..prefixEnd]
+        ulong gapStart = prefixEnd + 1;   // missing receipts for [gapStart .. emptyHead - 1]
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-emptytail-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            ulong visibleHead = emptyHead;
+            IBlockFinder dynamicHeadFinder = Substitute.For<IBlockFinder>();
+            dynamicHeadFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(visibleHead));
+            dynamicHeadFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= visibleHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            dynamicHeadFinder.FindHeader(Arg.Any<ulong>(), Arg.Any<BlockTreeLookupOptions>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead ? chain.BlockFinder.FindHeader(ci.ArgAt<ulong>(0), ci.ArgAt<BlockTreeLookupOptions>(1)) : null);
+            dynamicHeadFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= visibleHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+            dynamicHeadFinder.FindBlock(Arg.Any<ulong>(), Arg.Any<BlockTreeLookupOptions>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead ? chain.BlockFinder.FindBlock(ci.ArgAt<ulong>(0), ci.ArgAt<BlockTreeLookupOptions>(1)) : null);
+            dynamicHeadFinder.HasBlock(Arg.Any<ulong>(), Arg.Any<Hash256>()).Returns(ci => ci.ArgAt<ulong>(0) <= visibleHead && chain.BlockFinder.HasBlock(ci.ArgAt<ulong>(0), ci.ArgAt<Hash256>(1)));
+
+            IReceiptFinder gapReceipts = Substitute.For<IReceiptFinder>();
+            gapReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                ulong bn = (ulong)ci.Arg<Block>().Number;
+                return bn >= gapStart && bn < emptyHead ? [] : fullReceipts.Get(ci.Arg<Block>());
+            });
+
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(_ => new EthCapabilities(
+                new ChainHead(visibleHead, chain.BlockFinder.FindHeader(visibleHead)!.Hash!),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 0UL)));
+
+            using Mip16IndexService svc = new(
+                dir, dynamicHeadFinder, chain.Bridge, gapReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps);
+
+            // Initial sync indexes [1..prefixEnd] and stops at gapStart.
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((1UL, prefixEnd)));
+
+            // Even after multiple failed ticks, an empty tip at emptyHead with no readable nonempty block beyond
+            // the gap must NOT discard [1..prefixEnd].
+            svc.SyncToHead();
+            svc.SyncToHead();
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((1UL, prefixEnd)));
+
+            // Once head advances to receiptedHead (a readable nonempty block), StuckGapRetries ticks recover the tail [emptyHead..receiptedHead].
+            visibleHead = receiptedHead;
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((1UL, prefixEnd)));
+
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((emptyHead, receiptedHead)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
 }

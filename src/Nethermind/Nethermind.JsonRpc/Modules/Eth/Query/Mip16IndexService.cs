@@ -514,19 +514,21 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
             }
 
-            // Gate destructive backfill on completion of enabled ancient downloads and proof that the full range
-            // through the existing indexed tip can be replayed without stalling on an interior or suffix-start hole.
+            // Gate destructive backfill on completion of enabled ancient downloads, head catching up to the
+            // existing indexed tip (so a lagging head after LoadStartBlock cannot drop a preserved suffix
+            // without checking above head), and proof that the full range through curRngForBackfill.hi can be
+            // replayed without stalling on an interior or suffix-start hole.
             if (!ancientHistoryPending &&
                 headNum > 0 &&
                 eng.IndexedRange() is { } curRngForBackfill &&
                 curRngForBackfill.lo > 1 &&
+                headNum >= curRngForBackfill.hi &&
                 caps is not null &&
                 !caps.Blocks.Disabled &&
                 !caps.Receipts.Disabled)
             {
                 ulong availFloor = Math.Max(1UL, Math.Max(caps.Blocks.OldestBlock ?? 1UL, caps.Receipts.OldestBlock ?? 1UL));
-                ulong replayThrough = Math.Min(headNum, curRngForBackfill.hi);
-                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && CanBackfillRange(availFloor, replayThrough))
+                if (availFloor < curRngForBackfill.lo && CanBackfillRange(availFloor, curRngForBackfill.hi))
                 {
                     eng.ResetToStart(availFloor);
                     nextNum = availFloor;
@@ -631,15 +633,55 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                         }
                     }
 
+                    bool HasReadableNonEmptyTail(ulong minBn)
+                    {
+                        for (ulong bn = headNum; ; bn--)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return false;
+                            if (fastReceiptStorage is not null)
+                            {
+                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                                if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                                if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
+                                    return fastReceiptStorage.HasBlock(bn, hdr.Hash!);
+                            }
+                            else if (_receiptFinder is RegeneratingReceiptFinder && _receiptStorage is not null)
+                            {
+                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                                if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                                if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
+                                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
+                            }
+                            else
+                            {
+                                Block? b = _blockFinder.FindBlock(bn);
+                                if (b is null) return false;
+                                if (b.Transactions.Length != 0)
+                                {
+                                    try
+                                    {
+                                        return _receiptFinder.Get(b).Length == b.Transactions.Length;
+                                    }
+                                    catch (ResourceNotFoundException)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if (bn <= minBn) return false;
+                        }
+                    }
+
                     // If an ordinary receipt finder stalls on a permanent interior gap (e.g. StoreReceipts was off
-                    // for an earlier range) while newer blocks at head are readable, recover the readable tail
-                    // after StuckGapRetries consecutive failed ticks so a single-tick transient miss never drops the prefix.
+                    // for an earlier range) while newer blocks at head contain at least one readable nonempty block,
+                    // recover the readable tail after StuckGapRetries consecutive failed ticks so neither a transient
+                    // miss nor empty blocks beyond the gap drop a useful indexed prefix.
                     if (!didReset &&
                         !ancientHistoryPending &&
                         nextNum < headNum &&
                         !(nextNum < effectiveRetainedFloor && skippedFeedBound > 0) &&
                         !BlockReady(nextNum) &&
-                        SingleBlockReady(headNum))
+                        HasReadableNonEmptyTail(nextNum + 1))
                     {
                         if (_stuckNextNum == nextNum) _stuckTicks++;
                         else
