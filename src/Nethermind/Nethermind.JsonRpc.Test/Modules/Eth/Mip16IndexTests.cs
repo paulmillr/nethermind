@@ -1996,6 +1996,113 @@ public class Mip16IndexTests
             Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
             reopened.SyncToHead();
             Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
+
+            // Variant 2: Omit receipts ONLY for initialHead + 1 while keeping stateFloor's receipts on disk.
+            // Recovery must walk back from stateFloor + 1 and start at stateFloor (immediately above the hole),
+            // and subsequent ticks must not re-read stateFloor on every tick.
+            string dirWalkBack = Path.Combine(dir, "walkback");
+            using (Mip16IndexService seed2 = new(dirWalkBack, seedFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed2.SyncToHead();
+                Assert.That(seed2.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
+            }
+
+            int stateFloorReads = 0;
+            IReceiptStorage partialGapStorage = Substitute.For<IReceiptStorage>();
+            partialGapStorage.Get(Arg.Any<Block>(), Arg.Any<bool>(), Arg.Any<bool>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                ulong bn = (ulong)blk.Number;
+                if (bn == stateFloor) Interlocked.Increment(ref stateFloorReads);
+                return bn == initialHead + 1 ? [] : fullReceipts.Get(blk);
+            });
+            Nethermind.Consensus.Receipts.RegeneratingReceiptFinder partialRegenFinder = new(
+                partialGapStorage,
+                partialGapStorage,
+                chain.BlockFinder,
+                regenerator);
+
+            using Mip16IndexService reopened2 = new(
+                dirWalkBack, chain.BlockFinder, stateBridge, partialRegenFinder, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps);
+
+            reopened2.SyncToHead();
+            Assert.That(reopened2.Engine.IndexedRange(), Is.EqualTo((stateFloor, head)));
+            int readsAfterRecovery = stateFloorReads;
+            reopened2.SyncToHead();
+            reopened2.SyncToHead();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(reopened2.Engine.IndexedRange(), Is.EqualTo((stateFloor, head)));
+                Assert.That(stateFloorReads, Is.EqualTo(readsAfterRecovery), "subsequent ticks must stop at the hole instead of re-reading stateFloor");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_OrdinaryReceiptFinder_InteriorMissingReceiptDoesNotDiscardUsableSuffix()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 6; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong holeBlock = firstTxBlk + 1;       // missing interior receipt
+        ulong suffixStart = firstTxBlk + 3;     // index already covers [suffixStart..head]; [holeBlock+1..suffixStart-1] also stored
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-interiorhole-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // Seed an index covering [suffixStart..head].
+            using (Mip16IndexService seed = new(dir, chain.BlockFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.Engine.SetStartBlockIfEmpty(suffixStart);
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+            }
+
+            // Reopen with ordinary stored receipt finder (DeriveFromState=false), all bodies present,
+            // receipts stored for both endpoints (1 and suffixStart - 1) but missing at interior holeBlock.
+            int preSuffixReads = 0;
+            IReceiptFinder interiorHoleReceipts = Substitute.For<IReceiptFinder>();
+            interiorHoleReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                ulong bn = (ulong)blk.Number;
+                if (bn == suffixStart - 1) Interlocked.Increment(ref preSuffixReads);
+                return bn == holeBlock ? [] : fullReceipts.Get(blk);
+            });
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 0UL)));
+
+            using Mip16IndexService reopened = new(
+                dir, chain.BlockFinder, chain.Bridge, interiorHoleReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps);
+
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+            int readsAfterTick1 = preSuffixReads;
+            reopened.SyncToHead();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)), "interior missing receipt must keep the usable suffix intact");
+                Assert.That(preSuffixReads, Is.EqualTo(readsAfterTick1), "second tick should check the cached hole first instead of rescanning the tail");
+            }
         }
         finally
         {

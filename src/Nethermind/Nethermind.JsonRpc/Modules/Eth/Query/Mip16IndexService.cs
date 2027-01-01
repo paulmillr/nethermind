@@ -52,6 +52,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private volatile Mip16Index.Engine? _engine;
     private int _disposed;
     private bool _warnedUnanchored;
+    private ulong? _lastBackfillHole;
 
     internal bool IsReady => _engine is not null;
 
@@ -390,44 +391,89 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 return caps is not null && !caps.State.Disabled && caps.State.OldestBlock is { } sf && sf <= parent.Number;
             }
 
+            bool SingleBlockReady(ulong bn)
+            {
+                if (_shutdownCts.IsCancellationRequested) return false;
+                if (_receiptFinder is IReceiptStorage storage)
+                {
+                    BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                    if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                    return hdr.ReceiptsRoot == Keccak.EmptyTreeHash || storage.HasBlock(bn, hdr.Hash!);
+                }
+                Block? b = _blockFinder.FindBlock(bn);
+                if (b is null) return false;
+                if (b.Transactions.Length == 0) return true;
+                try
+                {
+                    return _receiptFinder.Get(b).Length == b.Transactions.Length;
+                }
+                catch (ResourceNotFoundException)
+                {
+                    return false;
+                }
+            }
+
             bool CanBackfillRange(ulong backfillStart, ulong gapEnd)
             {
-                if (!BlockReady(gapEnd) || !BlockReady(backfillStart)) return false;
-                if (_receiptFinder is not RegeneratingReceiptFinder) return true;
-                if (HasParentFullState(backfillStart)) return true;
-
-                // Below the state history floor, every non-empty block must have stored receipts;
-                // verify downward from the highest block lacking full parent state so any expired-state gap rejects immediately.
-                ulong missingStateHi = gapEnd;
-                if (HasParentFullState(gapEnd))
+                if (_lastBackfillHole is { } hole && hole >= backfillStart && hole <= gapEnd)
                 {
-                    ulong sLo = backfillStart;
-                    ulong sHi = gapEnd;
-                    while (sLo < sHi)
-                    {
-                        if (_shutdownCts.IsCancellationRequested) return false;
-                        ulong mid = sLo + (sHi - sLo + 1) / 2;
-                        if (!HasParentFullState(mid)) sLo = mid;
-                        else sHi = mid - 1;
-                    }
-                    missingStateHi = sLo;
+                    if (!SingleBlockReady(hole)) return false;
+                    _lastBackfillHole = null;
                 }
 
-                for (ulong bn = missingStateHi; ; bn--)
+                if (!SingleBlockReady(gapEnd))
+                {
+                    _lastBackfillHole = gapEnd;
+                    return false;
+                }
+                if (!SingleBlockReady(backfillStart))
+                {
+                    _lastBackfillHole = backfillStart;
+                    return false;
+                }
+
+                ulong checkHi = gapEnd;
+                if (_receiptFinder is RegeneratingReceiptFinder)
+                {
+                    if (HasParentFullState(backfillStart))
+                    {
+                        for (ulong bn = gapEnd; ; bn--)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return false;
+                            BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                            if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!))
+                            {
+                                _lastBackfillHole = bn;
+                                return false;
+                            }
+                            if (bn == backfillStart) return true;
+                        }
+                    }
+
+                    if (HasParentFullState(gapEnd))
+                    {
+                        ulong sLo = backfillStart;
+                        ulong sHi = gapEnd;
+                        while (sLo < sHi)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return false;
+                            ulong mid = sLo + (sHi - sLo + 1) / 2;
+                            if (!HasParentFullState(mid)) sLo = mid;
+                            else sHi = mid - 1;
+                        }
+                        checkHi = sLo;
+                    }
+                }
+
+                // Verify the interior downward from checkHi so any missing receipt in the middle keeps the
+                // usable suffix intact instead of resetting and stalling on the hole.
+                for (ulong bn = checkHi; ; bn--)
                 {
                     if (_shutdownCts.IsCancellationRequested) return false;
-                    Block? b = _blockFinder.FindBlock(bn);
-                    if (b is null) return false;
-                    if (b.Transactions.Length != 0)
+                    if (!SingleBlockReady(bn))
                     {
-                        try
-                        {
-                            if (_receiptFinder.Get(b).Length != b.Transactions.Length) return false;
-                        }
-                        catch (ResourceNotFoundException)
-                        {
-                            return false;
-                        }
+                        _lastBackfillHole = bn;
+                        return false;
                     }
                     if (bn == backfillStart) return true;
                 }
@@ -527,8 +573,16 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
 
                                 if (stateReadyStart <= headNum && BlockReady(stateReadyStart))
                                 {
-                                    eng.ResetToStart(stateReadyStart);
-                                    nextNum = stateReadyStart;
+                                    // Walk back from the state-history boundary over contiguous blocks whose receipts are
+                                    // still stored on disk so recovery starts immediately above the highest unavailable block.
+                                    ulong restartAt = stateReadyStart;
+                                    while (restartAt > probe + 1 && SingleBlockReady(restartAt - 1))
+                                    {
+                                        restartAt--;
+                                    }
+
+                                    eng.ResetToStart(restartAt);
+                                    nextNum = restartAt;
                                     dirty = true;
                                 }
                             }
