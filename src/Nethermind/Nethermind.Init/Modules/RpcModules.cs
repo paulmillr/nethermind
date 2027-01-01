@@ -168,7 +168,8 @@ public class RpcModules(IJsonRpcConfig jsonRpcConfig) : Module
                 logManager: ctx.ResolveOptional<ILogManager>(),
                 syncProgressResolver: ctx.ResolveOptional<ISyncProgressResolver>(),
                 syncConfig: ctx.ResolveOptional<ISyncConfig>(),
-                stateReader: ctx.ResolveOptional<IStateReader>()));
+                stateReader: ctx.ResolveOptional<IStateReader>(),
+                receiptStorage: ctx.ResolveOptional<IReceiptStorage>()));
         }
     }
 

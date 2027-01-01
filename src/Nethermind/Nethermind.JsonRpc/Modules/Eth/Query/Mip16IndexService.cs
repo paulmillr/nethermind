@@ -39,6 +39,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private readonly IBlockFinder _blockFinder;
     private readonly Func<Transaction, bool, Address?> _recoverTxSender;
     private readonly IReceiptFinder _receiptFinder;
+    private readonly IReceiptStorage? _receiptStorage;
     private readonly ISpecProvider _specProvider;
     private readonly IStoredTraceSource? _traceSource;
     private readonly IEthCapabilitiesProvider? _capabilitiesProvider;
@@ -53,6 +54,10 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private int _disposed;
     private bool _warnedUnanchored;
     private ulong? _lastBackfillHole;
+    private ulong? _stuckNextNum;
+    private int _stuckTicks;
+
+    internal int StuckGapRetries { get; set; } = 2;
 
     internal bool IsReady => _engine is not null;
 
@@ -73,12 +78,14 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         ILogManager? logManager = null,
         ISyncProgressResolver? syncProgressResolver = null,
         ISyncConfig? syncConfig = null,
-        IStateReader? stateReader = null)
+        IStateReader? stateReader = null,
+        IReceiptStorage? receiptStorage = null)
         : this(
             dir,
             blockFinder,
             (tx, useSignatureChainId) => ecdsa.TryRecoverAddress(tx, out Address? sender, useSignatureChainId) ? sender : null,
             receiptFinder,
+            receiptStorage,
             specProvider,
             traceSource,
             capabilitiesProvider,
@@ -101,12 +108,14 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         ILogManager? logManager = null,
         IEthCapabilitiesProvider? capabilitiesProvider = null,
         ISyncProgressResolver? syncProgressResolver = null,
-        ISyncConfig? syncConfig = null)
+        ISyncConfig? syncConfig = null,
+        IReceiptStorage? receiptStorage = null)
         : this(
             dir,
             blockFinder,
             blockchainBridge.RecoverTxSender,
             receiptFinder,
+            receiptStorage,
             specProvider,
             traceSource,
             capabilitiesProvider,
@@ -123,6 +132,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IBlockFinder blockFinder,
         Func<Transaction, bool, Address?> recoverTxSender,
         [KeyFilter(IReceiptFinder.RegenerableKey)] IReceiptFinder receiptFinder,
+        IReceiptStorage? receiptStorage,
         ISpecProvider specProvider,
         IStoredTraceSource? traceSource,
         IEthCapabilitiesProvider? capabilitiesProvider,
@@ -136,6 +146,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         _blockFinder = blockFinder;
         _recoverTxSender = recoverTxSender;
         _receiptFinder = receiptFinder;
+        _receiptStorage = receiptStorage;
         _specProvider = specProvider;
         _traceSource = traceSource;
         _capabilitiesProvider = capabilitiesProvider;
@@ -381,24 +392,35 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             ulong nextNum = eng.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
             if (eng.IndexedRange() != prevRng) dirty = true;
 
-            bool HasParentFullState(ulong bn)
+            bool CanRegenerateFromState(ulong bn)
             {
+                if (bn == 0) return false;
                 BlockHeader? hdr = _blockFinder.FindHeader(bn);
-                if (hdr is null || bn == 0) return false;
+                if (hdr is null || !_specProvider.GetSpec(hdr).IsEip658Enabled) return false;
                 BlockHeader? parent = _blockFinder.FindHeader(hdr.ParentHash!, BlockTreeLookupOptions.TotalDifficultyNotNeeded, bn - 1);
                 if (parent is null) return false;
                 if (_hasFullStateForBlock is not null) return _hasFullStateForBlock(parent);
                 return caps is not null && !caps.State.Disabled && caps.State.OldestBlock is { } sf && sf <= parent.Number;
             }
 
+            IReceiptStorage? fastReceiptStorage = _receiptFinder as IReceiptStorage
+                ?? (_receiptFinder is FullInfoReceiptFinder ? _receiptStorage : null);
+
             bool SingleBlockReady(ulong bn)
             {
                 if (_shutdownCts.IsCancellationRequested) return false;
-                if (_receiptFinder is IReceiptStorage storage)
+                if (fastReceiptStorage is not null)
                 {
                     BlockHeader? hdr = _blockFinder.FindHeader(bn);
                     if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
-                    return hdr.ReceiptsRoot == Keccak.EmptyTreeHash || storage.HasBlock(bn, hdr.Hash!);
+                    return hdr.ReceiptsRoot == Keccak.EmptyTreeHash || fastReceiptStorage.HasBlock(bn, hdr.Hash!);
+                }
+                if (_receiptFinder is RegeneratingReceiptFinder && _receiptStorage is not null)
+                {
+                    BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                    if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                    if (hdr.ReceiptsRoot == Keccak.EmptyTreeHash) return true;
+                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
                 }
                 Block? b = _blockFinder.FindBlock(bn);
                 if (b is null) return false;
@@ -435,8 +457,9 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 ulong checkHi = gapEnd;
                 if (_receiptFinder is RegeneratingReceiptFinder)
                 {
-                    if (HasParentFullState(backfillStart))
+                    if (CanRegenerateFromState(backfillStart))
                     {
+                        // Every block in [backfillStart..gapEnd] is post-EIP-658 with retained parent state; verify bodies exist.
                         for (ulong bn = gapEnd; ; bn--)
                         {
                             if (_shutdownCts.IsCancellationRequested) return false;
@@ -450,18 +473,30 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                         }
                     }
 
-                    if (HasParentFullState(gapEnd))
+                    if (CanRegenerateFromState(gapEnd))
                     {
+                        // Binary search for the highest block that cannot be regenerated (pre-EIP-658 or expired parent state),
+                        // verify bodies across the regenerable suffix, then require stored receipts below it.
                         ulong sLo = backfillStart;
                         ulong sHi = gapEnd;
                         while (sLo < sHi)
                         {
                             if (_shutdownCts.IsCancellationRequested) return false;
                             ulong mid = sLo + (sHi - sLo + 1) / 2;
-                            if (!HasParentFullState(mid)) sLo = mid;
+                            if (!CanRegenerateFromState(mid)) sLo = mid;
                             else sHi = mid - 1;
                         }
                         checkHi = sLo;
+                        for (ulong bn = gapEnd; bn > checkHi; bn--)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return false;
+                            BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                            if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!))
+                            {
+                                _lastBackfillHole = bn;
+                                return false;
+                            }
+                        }
                     }
                 }
 
@@ -479,8 +514,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
             }
 
-            // Gate destructive backfill on completion of enabled ancient downloads and proof that the gap before
-            // the existing suffix is actually closed, so DeriveFromState with stored early receipts does not ping-pong.
+            // Gate destructive backfill on completion of enabled ancient downloads and proof that the full range
+            // through the existing indexed tip can be replayed without stalling on an interior or suffix-start hole.
             if (!ancientHistoryPending &&
                 headNum > 0 &&
                 eng.IndexedRange() is { } curRngForBackfill &&
@@ -490,11 +525,14 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 !caps.Receipts.Disabled)
             {
                 ulong availFloor = Math.Max(1UL, Math.Max(caps.Blocks.OldestBlock ?? 1UL, caps.Receipts.OldestBlock ?? 1UL));
-                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && CanBackfillRange(availFloor, curRngForBackfill.lo - 1))
+                ulong replayThrough = Math.Min(headNum, curRngForBackfill.hi);
+                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && CanBackfillRange(availFloor, replayThrough))
                 {
                     eng.ResetToStart(availFloor);
                     nextNum = availFloor;
                     dirty = true;
+                    _stuckNextNum = null;
+                    _stuckTicks = 0;
                 }
             }
 
@@ -553,11 +591,11 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
 
                         if (probe <= headNum && probe > 0)
                         {
-                            if (!HasParentFullState(probe))
+                            if (!CanRegenerateFromState(probe))
                             {
-                                // Binary search [probe + 1 .. headNum] for the lowest block whose parent state is retained.
+                                // Binary search [probe + 1 .. headNum] for the lowest post-EIP-658 block with retained parent state.
                                 ulong stateReadyStart = headNum + 1;
-                                if (probe < headNum && HasParentFullState(headNum))
+                                if (probe < headNum && CanRegenerateFromState(headNum))
                                 {
                                     ulong sLo = probe + 1;
                                     ulong sHi = headNum;
@@ -565,7 +603,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                                     {
                                         if (_shutdownCts.IsCancellationRequested) return;
                                         ulong mid = sLo + (sHi - sLo) / 2;
-                                        if (HasParentFullState(mid)) sHi = mid;
+                                        if (CanRegenerateFromState(mid)) sHi = mid;
                                         else sLo = mid + 1;
                                     }
                                     stateReadyStart = sLo;
@@ -584,7 +622,42 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                                     eng.ResetToStart(restartAt);
                                     nextNum = restartAt;
                                     dirty = true;
+                                    didReset = true;
+                                    _lastBackfillHole = restartAt > 0 ? restartAt - 1 : null;
+                                    _stuckNextNum = null;
+                                    _stuckTicks = 0;
                                 }
+                            }
+                        }
+                    }
+
+                    // If an ordinary receipt finder stalls on a permanent interior gap (e.g. StoreReceipts was off
+                    // for an earlier range) while newer blocks at head are readable, recover the readable tail
+                    // after StuckGapRetries consecutive failed ticks so a single-tick transient miss never drops the prefix.
+                    if (!didReset &&
+                        !ancientHistoryPending &&
+                        nextNum < headNum &&
+                        !(nextNum < effectiveRetainedFloor && skippedFeedBound > 0) &&
+                        !BlockReady(nextNum) &&
+                        SingleBlockReady(headNum))
+                    {
+                        if (_stuckNextNum == nextNum) _stuckTicks++;
+                        else
+                        {
+                            _stuckNextNum = nextNum;
+                            _stuckTicks = 1;
+                        }
+
+                        if (_stuckTicks >= Math.Max(1, StuckGapRetries))
+                        {
+                            ulong tailStart = FindReadyFloor(nextNum + 1);
+                            if (tailStart <= headNum && SingleBlockReady(tailStart))
+                            {
+                                eng.ResetToStart(tailStart);
+                                nextNum = tailStart;
+                                dirty = true;
+                                _stuckNextNum = null;
+                                _stuckTicks = 0;
                             }
                         }
                     }
@@ -608,6 +681,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                     byte[] miner = block.Header.Beneficiary?.Bytes.ToArray() ?? new byte[20];
                     eng.PushBlock(new Mip16Index.BlockEvent(n, bhash, phash, miner, block.Header.Timestamp, tracedOk, (uint)block.Transactions.Length, posts));
                     dirty = true;
+                    _stuckNextNum = null;
+                    _stuckTicks = 0;
                 }
             }
             if (dirty) eng.MarkClean();
