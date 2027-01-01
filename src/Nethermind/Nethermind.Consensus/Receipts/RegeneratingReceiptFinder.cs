@@ -89,6 +89,13 @@ public sealed class RegeneratingReceiptFinder(
         Block? found = FindBlock(blockHash);
         if (!TryRegenerate(found, out TxReceipt[]? regenerated))
         {
+            if (found is null
+                && blockFinder.FindHeader(blockHash, BlockTreeLookupOptions.TotalDifficultyNotNeeded, blockNumber) is { } hdr
+                && hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
+            {
+                throw new ResourceNotFoundException(
+                    $"Receipts for block {blockNumber} ({blockHash}) are neither stored nor reproducible because the block body is not available.");
+            }
             ThrowIfUnanswerable(found);
             return inner.TryGetReceiptsIterator(blockNumber, blockHash, out iterator);
         }
