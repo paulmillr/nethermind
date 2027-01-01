@@ -380,8 +380,61 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             ulong nextNum = eng.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
             if (eng.IndexedRange() != prevRng) dirty = true;
 
-            // Gate destructive backfill on completion of enabled ancient downloads so active descending feeds
-            // do not repeatedly wipe and rebuild the indexed suffix on every sync tick.
+            bool HasParentFullState(ulong bn)
+            {
+                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                if (hdr is null || bn == 0) return false;
+                BlockHeader? parent = _blockFinder.FindHeader(hdr.ParentHash!, BlockTreeLookupOptions.TotalDifficultyNotNeeded, bn - 1);
+                if (parent is null) return false;
+                if (_hasFullStateForBlock is not null) return _hasFullStateForBlock(parent);
+                return caps is not null && !caps.State.Disabled && caps.State.OldestBlock is { } sf && sf <= parent.Number;
+            }
+
+            bool CanBackfillRange(ulong backfillStart, ulong gapEnd)
+            {
+                if (!BlockReady(gapEnd) || !BlockReady(backfillStart)) return false;
+                if (_receiptFinder is not RegeneratingReceiptFinder) return true;
+                if (HasParentFullState(backfillStart)) return true;
+
+                // Below the state history floor, every non-empty block must have stored receipts;
+                // verify downward from the highest block lacking full parent state so any expired-state gap rejects immediately.
+                ulong missingStateHi = gapEnd;
+                if (HasParentFullState(gapEnd))
+                {
+                    ulong sLo = backfillStart;
+                    ulong sHi = gapEnd;
+                    while (sLo < sHi)
+                    {
+                        if (_shutdownCts.IsCancellationRequested) return false;
+                        ulong mid = sLo + (sHi - sLo + 1) / 2;
+                        if (!HasParentFullState(mid)) sLo = mid;
+                        else sHi = mid - 1;
+                    }
+                    missingStateHi = sLo;
+                }
+
+                for (ulong bn = missingStateHi; ; bn--)
+                {
+                    if (_shutdownCts.IsCancellationRequested) return false;
+                    Block? b = _blockFinder.FindBlock(bn);
+                    if (b is null) return false;
+                    if (b.Transactions.Length != 0)
+                    {
+                        try
+                        {
+                            if (_receiptFinder.Get(b).Length != b.Transactions.Length) return false;
+                        }
+                        catch (ResourceNotFoundException)
+                        {
+                            return false;
+                        }
+                    }
+                    if (bn == backfillStart) return true;
+                }
+            }
+
+            // Gate destructive backfill on completion of enabled ancient downloads and proof that the gap before
+            // the existing suffix is actually closed, so DeriveFromState with stored early receipts does not ping-pong.
             if (!ancientHistoryPending &&
                 headNum > 0 &&
                 eng.IndexedRange() is { } curRngForBackfill &&
@@ -391,7 +444,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 !caps.Receipts.Disabled)
             {
                 ulong availFloor = Math.Max(1UL, Math.Max(caps.Blocks.OldestBlock ?? 1UL, caps.Receipts.OldestBlock ?? 1UL));
-                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && BlockReady(availFloor))
+                if (availFloor < curRngForBackfill.lo && availFloor <= headNum && CanBackfillRange(availFloor, curRngForBackfill.lo - 1))
                 {
                     eng.ResetToStart(availFloor);
                     nextNum = availFloor;
@@ -454,16 +507,6 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
 
                         if (probe <= headNum && probe > 0)
                         {
-                            bool HasParentFullState(ulong bn)
-                            {
-                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
-                                if (hdr is null || bn == 0) return false;
-                                BlockHeader? parent = _blockFinder.FindHeader(hdr.ParentHash!, BlockTreeLookupOptions.TotalDifficultyNotNeeded, bn - 1);
-                                if (parent is null) return false;
-                                if (_hasFullStateForBlock is not null) return _hasFullStateForBlock(parent);
-                                return caps is not null && !caps.State.Disabled && caps.State.OldestBlock is { } sf && sf <= parent.Number;
-                            }
-
                             if (!HasParentFullState(probe))
                             {
                                 // Binary search [probe + 1 .. headNum] for the lowest block whose parent state is retained.

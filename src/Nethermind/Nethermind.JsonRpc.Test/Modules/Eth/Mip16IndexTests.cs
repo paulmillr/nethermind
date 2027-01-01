@@ -1946,15 +1946,14 @@ public class Mip16IndexTests
                 Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
             }
 
-            // Simulate Receipt.DeriveFromState: no stored receipt bodies for blocks > initialHead,
-            // no body pruning (Blocks.OldestBlock = 0), and rolling flat history pruned below stateFloor.
+            // Simulate Receipt.DeriveFromState: keep stored receipts through initialHead, omit receipt bodies
+            // for initialHead+1..stateFloor while parent states below stateFloor expired, and keep bodies intact (Blocks.OldestBlock=0).
             IReceiptStorage omittedStorage = Substitute.For<IReceiptStorage>();
             omittedStorage.Get(Arg.Any<Block>(), Arg.Any<bool>(), Arg.Any<bool>()).Returns(ci =>
             {
                 Block blk = ci.Arg<Block>();
-                // Stored only for blocks whose parent state is retained (standing in for successful regeneration)
-                // while omitted for blocks below stateFloor + 1 so RegeneratingReceiptFinder throws ResourceNotFoundException.
-                return (ulong)blk.Number > stateFloor ? fullReceipts.Get(blk) : [];
+                // Stored for 1..initialHead and derivable for blocks > stateFloor; missing for initialHead+1..stateFloor.
+                return (ulong)blk.Number <= initialHead || (ulong)blk.Number > stateFloor ? fullReceipts.Get(blk) : [];
             });
             Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv> failingEnv =
                 Substitute.For<Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv>>();
@@ -1989,6 +1988,12 @@ public class Mip16IndexTests
                 dir, chain.BlockFinder, stateBridge, regeneratingFinder, chain.SpecProvider, null,
                 startTimer: false, capabilitiesProvider: caps);
 
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
+
+            // Subsequent ticks must NOT discard the recovered suffix even though BlockReady(1) succeeds via stored early receipts.
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
             reopened.SyncToHead();
             Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
         }
