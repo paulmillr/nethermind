@@ -98,6 +98,9 @@ namespace Nethermind.Blockchain.Receipts
         public bool HasBlock(ulong blockNumber, Hash256 hash)
             => _receipts.ContainsKey(hash);
 
+        public bool HasDurableBlock(ulong blockNumber, Hash256 hash)
+            => HasBlock(blockNumber, hash);
+
         public void EnsureCanonical(Block block)
         {
             Hash256 blockHash = block.GetOrCalculateHash();

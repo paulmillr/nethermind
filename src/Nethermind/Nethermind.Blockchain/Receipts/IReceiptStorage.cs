@@ -43,6 +43,14 @@ namespace Nethermind.Blockchain.Receipts
         bool TryInsertNetworkReceipts(Block block, ReadOnlyMemory<byte> blockReceipts, bool withBloom, bool ensureCanonical) => false;
 
         bool HasBlock(ulong blockNumber, Hash256 hash);
+
+        /// <summary>
+        /// Returns <see langword="true"/> only when the receipts of <paramref name="blockNumber"/>/<paramref name="hash"/>
+        /// are durably stored (or queued for durable persistence), excluding ephemeral in-memory cache-only hits that can
+        /// be evicted without bumping <see cref="RemovalVersion"/>.
+        /// </summary>
+        bool HasDurableBlock(ulong blockNumber, Hash256 hash) => false;
+
         void RemoveReceipts(Block block);
 
         /// <summary>
