@@ -1027,7 +1027,7 @@ namespace Nethermind.Blockchain
             ulong highestRemainingLevel = currentNumber.SaturatingSub(1ul);
             ChainLevelInfo? nextLevel = null;
 
-            bool mutatedCanonical = false;
+            CanonicalMutationState mutatedCanonical = default;
             try
             {
                 using BatchWrite batch = _chainLevelInfoRepository.StartBatch();
@@ -1042,7 +1042,7 @@ namespace Nethermind.Blockchain
                     {
                         if (currentLevel.MainChainBlock is { } mainBlock && currentHashes.Contains(mainBlock.BlockHash))
                         {
-                            BeginCanonicalMutation(ref mutatedCanonical);
+                            BeginCanonicalMutation(ref mutatedCanonical, currentNumber);
                         }
 
                         BlockInfo[] remainingBlockInfos = currentLevel.BlockInfos.Where(bi => !currentHashes.Contains(bi.BlockHash)).ToArray();
@@ -1102,7 +1102,7 @@ namespace Nethermind.Blockchain
             }
             finally
             {
-                if (mutatedCanonical) EndCanonicalMutation();
+                if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
             }
         }
 
@@ -1131,6 +1131,17 @@ namespace Nethermind.Blockchain
         public bool IsMainChain(BlockHeader blockHeader) =>
             LoadLevel(blockHeader.Number)?.MainChainBlock?.BlockHash.Equals(blockHeader.Hash) == true;
 
+        private struct CanonicalMutationState
+        {
+            public bool Active;
+            public ulong MinLevel;
+        }
+
+        private const int CanonicalMutationHistorySize = 64;
+        private readonly Lock _canonicalMutationHistoryLock = new();
+        private readonly (long Version, ulong MinLevel)[] _canonicalMutationHistory = new (long, ulong)[CanonicalMutationHistorySize];
+        private int _canonicalMutationHistoryHead;
+        private int _canonicalMutationHistoryCount;
         private long _canonicalChanges;
         private int _activeCanonicalMutations;
 
@@ -1142,21 +1153,66 @@ namespace Nethermind.Blockchain
                 long v1 = Volatile.Read(ref _canonicalChanges);
                 int active = Volatile.Read(ref _activeCanonicalMutations);
                 long v2 = Volatile.Read(ref _canonicalChanges);
-                return active != 0 || v1 != v2 ? -1 : v1;
+                return active != 0 || v1 != v2 ? IBlockFinder.InFlightCanonicalMutationVersion : v1;
             }
         }
 
-        private void BeginCanonicalMutation(ref bool mutated)
+        /// <inheritdoc/>
+        public bool IsCanonicalUnchangedThrough(long fromVersion, long toVersion, ulong maxBlockNumber)
         {
-            if (mutated) return;
-            mutated = true;
-            Interlocked.Increment(ref _activeCanonicalMutations);
-            Interlocked.Increment(ref _canonicalChanges);
+            if (fromVersion < 0 || toVersion < 0 || toVersion < fromVersion) return false;
+            if (fromVersion == toVersion) return true;
+
+            using (_canonicalMutationHistoryLock.EnterScope())
+            {
+                if (_canonicalMutationHistoryCount == 0) return false;
+
+                int oldestIdx = (_canonicalMutationHistoryHead - _canonicalMutationHistoryCount + CanonicalMutationHistorySize) % CanonicalMutationHistorySize;
+                if (_canonicalMutationHistoryCount == CanonicalMutationHistorySize
+                    && _canonicalMutationHistory[oldestIdx].Version > fromVersion)
+                {
+                    return false;
+                }
+
+                bool coveredEnd = false;
+                for (int i = 0; i < _canonicalMutationHistoryCount; i++)
+                {
+                    int idx = (oldestIdx + i) % CanonicalMutationHistorySize;
+                    (long version, ulong minLevel) = _canonicalMutationHistory[idx];
+                    if (version <= fromVersion) continue;
+                    if (version > toVersion) break;
+                    if (minLevel <= maxBlockNumber) return false;
+                    if (version == toVersion) coveredEnd = true;
+                }
+
+                return coveredEnd;
+            }
         }
 
-        private void EndCanonicalMutation()
+        private void BeginCanonicalMutation(ref CanonicalMutationState state, ulong levelNumber)
         {
-            Interlocked.Increment(ref _canonicalChanges);
+            if (!state.Active)
+            {
+                state.Active = true;
+                state.MinLevel = levelNumber;
+                Interlocked.Increment(ref _activeCanonicalMutations);
+                Interlocked.Increment(ref _canonicalChanges);
+            }
+            else if (levelNumber < state.MinLevel)
+            {
+                state.MinLevel = levelNumber;
+            }
+        }
+
+        private void EndCanonicalMutation(in CanonicalMutationState state)
+        {
+            using (_canonicalMutationHistoryLock.EnterScope())
+            {
+                long endVersion = Interlocked.Increment(ref _canonicalChanges);
+                _canonicalMutationHistory[_canonicalMutationHistoryHead] = (endVersion, state.MinLevel);
+                _canonicalMutationHistoryHead = (_canonicalMutationHistoryHead + 1) % CanonicalMutationHistorySize;
+                if (_canonicalMutationHistoryCount < CanonicalMutationHistorySize) _canonicalMutationHistoryCount++;
+            }
             Interlocked.Decrement(ref _activeCanonicalMutations);
         }
 
@@ -1319,7 +1375,7 @@ namespace Nethermind.Blockchain
             using ArrayPoolListRef<(ulong Number, Hash256 Hash)> removedFromMain = new(0);
             Block? headBlock = null;
 
-            bool mutatedCanonical = false;
+            CanonicalMutationState mutatedCanonical = default;
             try
             {
                 using BatchWrite batch = _chainLevelInfoRepository.StartBatch();
@@ -1340,7 +1396,7 @@ namespace Nethermind.Blockchain
 
                             if (level.HasBlockOnMainChain)
                             {
-                                BeginCanonicalMutation(ref mutatedCanonical);
+                                BeginCanonicalMutation(ref mutatedCanonical, levelNumber);
                                 if (levelNumber == previousHeadNumber) previousHeadRemovedFromMain = true;
                             }
                             level.HasBlockOnMainChain = false;
@@ -1397,7 +1453,7 @@ namespace Nethermind.Blockchain
             }
             finally
             {
-                if (mutatedCanonical) EndCanonicalMutation();
+                if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
             }
 
             if (previousHeadRemovedFromMain && Head?.Hash != previousHeadHash) Metrics.Reorganizations++;
@@ -1760,7 +1816,7 @@ namespace Nethermind.Blockchain
         /// </remarks>
         /// <returns>The hash of the block that was on main at this level before the move, or null if none.</returns>
         /// <exception cref="InvalidOperationException">Invalid block</exception>
-        private Hash256? MoveHeaderToMain(BlockHeader header, BatchWrite batch, bool wasProcessed, ref bool mutatedCanonical)
+        private Hash256? MoveHeaderToMain(BlockHeader header, BatchWrite batch, bool wasProcessed, ref CanonicalMutationState mutatedCanonical)
         {
             if (Logger.IsTrace) Logger.Trace($"Moving {header.ToString(BlockHeader.Format.Short)} to main");
             if (header.Hash is null)
@@ -1778,7 +1834,7 @@ namespace Nethermind.Blockchain
             Hash256? hashOfThePreviousMainBlock = level.MainChainBlock?.BlockHash;
             if (hashOfThePreviousMainBlock is not null && hashOfThePreviousMainBlock != header.Hash)
             {
-                BeginCanonicalMutation(ref mutatedCanonical);
+                BeginCanonicalMutation(ref mutatedCanonical, header.Number);
             }
 
             BlockInfo info = level.BlockInfos[index.Value];
@@ -1934,7 +1990,7 @@ namespace Nethermind.Blockchain
             {
                 if (isCurrentHead)
                 {
-                    bool mutatedCanonical = false;
+                    CanonicalMutationState mutatedCanonical = default;
                     try
                     {
                         using BatchWrite batch = _chainLevelInfoRepository.StartBatch();
@@ -1942,7 +1998,7 @@ namespace Nethermind.Blockchain
                     }
                     finally
                     {
-                        if (mutatedCanonical) EndCanonicalMutation();
+                        if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
                     }
                 }
                 // Updating an existing canonical block clears the canonical markers above it.
@@ -1992,7 +2048,7 @@ namespace Nethermind.Blockchain
 
         private ChainLevelInfo UpdateOrCreateLevel(ulong number, BlockInfo blockInfo, bool setAsMain = false, bool keepExistingMetadata = false)
         {
-            bool mutatedCanonical = false;
+            CanonicalMutationState mutatedCanonical = default;
             try
             {
                 using BatchWrite? batch = _chainLevelInfoRepository.StartBatch();
@@ -2006,7 +2062,7 @@ namespace Nethermind.Blockchain
 
                 if (setAsMain && level?.MainChainBlock is { } prev && prev.BlockHash != blockInfo.BlockHash)
                 {
-                    BeginCanonicalMutation(ref mutatedCanonical);
+                    BeginCanonicalMutation(ref mutatedCanonical, number);
                 }
 
                 if (level is not null)
@@ -2034,13 +2090,13 @@ namespace Nethermind.Blockchain
             }
             finally
             {
-                if (mutatedCanonical) EndCanonicalMutation();
+                if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
             }
         }
 
         private void UpdateOrCreateLevel(in ArrayPoolListRef<(ulong number, BlockInfo blockInfo)> blockInfos, bool setAsMain = false)
         {
-            bool mutatedCanonical = false;
+            CanonicalMutationState mutatedCanonical = default;
             try
             {
                 using BatchWrite? batch = _chainLevelInfoRepository.StartBatch();
@@ -2065,7 +2121,7 @@ namespace Nethermind.Blockchain
 
                     if (setAsMain && level?.MainChainBlock is { } prev && prev.BlockHash != blockInfo.BlockHash)
                     {
-                        BeginCanonicalMutation(ref mutatedCanonical);
+                        BeginCanonicalMutation(ref mutatedCanonical, number);
                     }
 
                     if (level is not null)
@@ -2096,7 +2152,7 @@ namespace Nethermind.Blockchain
             }
             finally
             {
-                if (mutatedCanonical) EndCanonicalMutation();
+                if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
             }
         }
 
@@ -2395,7 +2451,7 @@ namespace Nethermind.Blockchain
                     ?? throw new InvalidOperationException("The replacement head block is unavailable.");
             }
 
-            bool mutatedCanonical = false;
+            CanonicalMutationState mutatedCanonical = default;
             try
             {
                 using BatchWrite batch = _chainLevelInfoRepository.StartBatch();
@@ -2427,7 +2483,7 @@ namespace Nethermind.Blockchain
 
                         if (chainLevelInfo.HasBlockOnMainChain)
                         {
-                            BeginCanonicalMutation(ref mutatedCanonical);
+                            BeginCanonicalMutation(ref mutatedCanonical, i);
                         }
 
                         _chainLevelInfoRepository.Delete(i, batch);
@@ -2455,7 +2511,7 @@ namespace Nethermind.Blockchain
             }
             finally
             {
-                if (mutatedCanonical) EndCanonicalMutation();
+                if (mutatedCanonical.Active) EndCanonicalMutation(in mutatedCanonical);
             }
 
             if (BestKnownNumber <= endNumber)
