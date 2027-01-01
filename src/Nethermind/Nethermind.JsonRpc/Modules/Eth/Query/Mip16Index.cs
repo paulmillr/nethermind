@@ -608,15 +608,43 @@ internal static unsafe partial class Mip16Index
     public static List<ulong[]>? BuildFrameClauses(
         uint flags, bool transfersOnly, IReadOnlyList<byte[]>? froms, IReadOnlyList<byte[]>? tos, IReadOnlyList<byte[]>? sels)
     {
-        _ = (flags, transfersOnly, sels);
+        // Local Nethermind segments (flags without HistFlagUntypedTopics/HistFlagNoTx) emit TagEthOut, TagEthIn,
+        // and TagTraceToSel; CDN snapshot segments only guarantee TagTraceFrom/TagTraceTo.
+        bool hasExtendedTraceKeys = (flags & (HistFlagUntypedTopics | HistFlagNoTx)) == 0;
         List<ulong[]> clauses = [];
+        if (transfersOnly && hasExtendedTraceKeys)
+        {
+            if (froms is { Count: > 0 })
+            {
+                ulong[] cl = new ulong[froms.Count];
+                for (int i = 0; i < froms.Count; i++) cl[i] = HashTagAddr(TagEthOut, froms[i]);
+                clauses.Add(cl);
+            }
+            if (tos is { Count: > 0 })
+            {
+                ulong[] cl = new ulong[tos.Count];
+                for (int i = 0; i < tos.Count; i++) cl[i] = HashTagAddr(TagEthIn, tos[i]);
+                clauses.Add(cl);
+            }
+            return clauses.Count == 0 ? null : clauses;
+        }
+
         if (froms is { Count: > 0 })
         {
             ulong[] cl = new ulong[froms.Count];
             for (int i = 0; i < froms.Count; i++) cl[i] = HashTagAddr(TagTraceFrom, froms[i]);
             clauses.Add(cl);
         }
-        if (tos is { Count: > 0 })
+        if (hasExtendedTraceKeys && tos is { Count: > 0 } && sels is { Count: > 0 } && (long)tos.Count * sels.Count <= 32L)
+        {
+            ulong[] cl = new ulong[tos.Count * sels.Count];
+            int k = 0;
+            for (int i = 0; i < tos.Count; i++)
+                for (int j = 0; j < sels.Count; j++)
+                    cl[k++] = HashTagAddrSel(TagTraceToSel, tos[i], sels[j]);
+            clauses.Add(cl);
+        }
+        else if (tos is { Count: > 0 })
         {
             ulong[] cl = new ulong[tos.Count];
             for (int i = 0; i < tos.Count; i++) cl[i] = HashTagAddr(TagTraceTo, tos[i]);

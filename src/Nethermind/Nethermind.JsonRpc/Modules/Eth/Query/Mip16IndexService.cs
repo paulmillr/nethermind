@@ -806,19 +806,6 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                     posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddrSel(Mip16Index.TagTxToSel, toAddr.Bytes, tx.Data.Span[..4]), (uint)i));
                 }
             }
-            else if (sender is not null)
-            {
-                toAddr = ContractAddress.From(sender, tx.Nonce);
-                posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagTxTo, toAddr.Bytes), (uint)i));
-            }
-            bool okStatus = rc is null || rc.PostTransactionState is not null || rc.StatusCode == StatusCode.Success;
-            if (tx.Value > UInt256.Zero && okStatus)
-            {
-                if (sender is not null)
-                    posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagTxEthOut, sender.Bytes), (uint)i));
-                if (toAddr is not null)
-                    posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagTxEthIn, toAddr.Bytes), (uint)i));
-            }
             if (rc?.Logs is not null)
             {
                 foreach (LogEntry lg in rc.Logs)
@@ -874,21 +861,13 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                             if (TryParseHexSel(f.Input, out byte[] sel))
                                 posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddrSel(Mip16Index.TagTraceToSel, toB, sel), ti));
                         }
-                        bool nonZeroVal = !string.IsNullOrEmpty(f.Value) && f.Value != "0x0";
-                        bool movesValue = nonZeroVal && f.Type is not ("DELEGATECALL" or "CALLCODE");
+                        bool movesValue = IsNonZeroHexQuantity(f.Value) && f.Type is not ("DELEGATECALL" or "CALLCODE");
                         if (movesValue)
                         {
                             if (fromB is not null)
                                 posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagEthOut, fromB), ti));
                             if (toB is not null)
                                 posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagEthIn, toB), ti));
-                            if (f.TraceAddress.Length > 0)
-                            {
-                                if (fromB is not null)
-                                    posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagIntEthOut, fromB), ti));
-                                if (toB is not null)
-                                    posts.Add(new Mip16Index.Posting(Mip16Index.HashTagAddr(Mip16Index.TagIntEthIn, toB), ti));
-                            }
                         }
                     }
                 }
@@ -912,6 +891,17 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             }
         }
         return posts;
+    }
+
+    private static bool IsNonZeroHexQuantity(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        ReadOnlySpan<char> hex = s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s.AsSpan(2) : s.AsSpan();
+        for (int i = 0; i < hex.Length; i++)
+        {
+            if (hex[i] != '0') return true;
+        }
+        return false;
     }
 
     private static byte[]? TryParseHexAddr(string? s)

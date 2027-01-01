@@ -1373,6 +1373,9 @@ public class Mip16IndexTests
 
     private sealed class CallbackTraceSource(IStoredTraceSource inner, Action<ulong> onRead) : IStoredTraceSource
     {
+        public void EnsureRangeAvailable(ulong low, ulong high, CancellationToken cancellationToken) =>
+            inner.EnsureRangeAvailable(low, high, cancellationToken);
+
         public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
             ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
         {
@@ -2878,6 +2881,122 @@ public class Mip16IndexTests
             visibleHead = receiptedTip;
             regenSvc.SyncToHead();
             Assert.That(regenSvc.Engine.IndexedRange(), Is.EqualTo((emptyTip, receiptedTip)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_FramePlannerUsesTransferAndSelectorKeysAndSkipsFalsePositiveBlocks()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        Address recipient = TestItem.AddressC;
+        byte[] selOther = Bytes.FromHexString("0x11111111");
+        byte[] selTarget = Bytes.FromHexString("0xa9059cbb");
+
+        ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+        // Block A: zero-value call to recipient with selOther.
+        Transaction zeroValTx = Build.A.Transaction.WithTo(recipient).WithValue(0).WithData(selOther).WithNonce(nonce++).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+        await chain.AddBlock(zeroValTx);
+        ulong zeroValBlock = (ulong)chain.BlockTree.Head!.Number;
+
+        // Block B: non-zero-value transfer to recipient with selTarget.
+        Transaction transferTx = Build.A.Transaction.WithTo(recipient).WithValue(5).WithData(selTarget).WithNonce(nonce++).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+        await chain.AddBlock(transferTx);
+        ulong transferBlock = (ulong)chain.BlockTree.Head!.Number;
+
+        // Block C: contract creation (tx.To == null) with derived contract address.
+        ulong createNonce = nonce++;
+        Address createdAddr = ContractAddress.From(TestItem.AddressA, createNonce);
+        Transaction createTx = Build.A.Transaction.WithCode([0x00]).WithNonce(createNonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+        await chain.AddBlock(createTx);
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+        MockTraceSource traces = new(chain);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-frameplan-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, traces, startTimer: false);
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+
+            HashSet<ulong> readBlocks = [];
+            IStoredTraceSource trackingTraces = new CallbackTraceSource(traces, bn => readBlocks.Add(bn));
+            IQueryRpcModule module = new QueryRpcModule(
+                chain.BlockFinder,
+                chain.Bridge,
+                receipts,
+                chain.Container.Resolve<ILogFinder>(),
+                chain.Container.Resolve<FilterStore>(),
+                new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
+                chain.SpecProvider,
+                chain.RpcConfig,
+                chain.Container.Resolve<ILogIndexStorage>(),
+                trackingTraces,
+                mip16Index: svc);
+
+            // 1. to-filtered eth_queryTransfers must use TagEthIn and skip zeroValBlock without calling ReadFrames on it.
+            readBlocks.Clear();
+            using JsonDocument xferResp = JsonDocument.Parse(await RpcTest.TestSerializedRequest(module, "eth_queryTransfers", new
+            {
+                fromBlock = $"0x{zeroValBlock:x}",
+                toBlock = $"0x{head:x}",
+                filter = new { to = recipient.ToString(true, false) },
+            }));
+            JsonElement xferArr = xferResp.RootElement.GetProperty("result").GetProperty("data").GetProperty("transfers");
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(xferArr.GetArrayLength(), Is.EqualTo(1));
+                Assert.That(xferArr[0].GetProperty("blockNumber").GetString(), Is.EqualTo($"0x{transferBlock:x}"));
+                Assert.That(readBlocks, Does.Contain(transferBlock));
+                Assert.That(readBlocks, Does.Not.Contain(zeroValBlock), "zero-value call block must be pruned by TagEthIn");
+            }
+
+            // 2. to + selector eth_queryTraces must use TagTraceToSel and skip zeroValBlock (different selector).
+            readBlocks.Clear();
+            using JsonDocument traceResp = JsonDocument.Parse(await RpcTest.TestSerializedRequest(module, "eth_queryTraces", new
+            {
+                fromBlock = $"0x{zeroValBlock:x}",
+                toBlock = $"0x{head:x}",
+                filter = new { to = recipient.ToString(true, false), selector = "0xa9059cbb" },
+            }));
+            JsonElement traceArr = traceResp.RootElement.GetProperty("result").GetProperty("data").GetProperty("traces");
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(traceArr.GetArrayLength(), Is.EqualTo(1));
+                Assert.That(traceArr[0].GetProperty("blockNumber").GetString(), Is.EqualTo($"0x{transferBlock:x}"));
+                Assert.That(readBlocks, Does.Contain(transferBlock));
+                Assert.That(readBlocks, Does.Not.Contain(zeroValBlock), "non-matching selector block must be pruned by TagTraceToSel");
+            }
+
+            // 3. Contract creation must NOT post derived address under TagTxTo.
+            bool txPlanOk = svc.Engine.TryQueryCandidatesBatchPlan(
+                (fl, tr) => Mip16Index.BuildTxClauses(fl, tr, null, [createdAddr.Bytes.ToArray()], null),
+                1, head, desc: false, needTraces: false, maxBlocks: 64,
+                n => chain.BlockFinder.FindHeader(n)?.Hash?.Bytes.ToArray(),
+                out List<Mip16Index.BlockTx> txCands, out _, out _);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(txPlanOk, Is.True);
+                Assert.That(txCands, Is.Empty, "contract creation with null tx.To must not emit a TagTxTo posting");
+            }
+
+            // 4. CDN snapshot segments (HistFlagUntypedTopics | HistFlagNoTx) must retain TagTraceFrom/TagTraceTo clauses.
+            byte[] toBytes = recipient.Bytes.ToArray();
+            List<ulong[]>? cdnXferClauses = Mip16Index.BuildFrameClauses(Mip16Index.HistFlagUntypedTopics | Mip16Index.HistFlagNoTx, transfersOnly: true, null, [toBytes], null);
+            List<ulong[]>? cdnSelClauses = Mip16Index.BuildFrameClauses(Mip16Index.HistFlagUntypedTopics | Mip16Index.HistFlagNoTx, transfersOnly: false, null, [toBytes], [selTarget]);
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(cdnXferClauses, Is.Not.Null);
+                Assert.That(cdnXferClauses![0][0], Is.EqualTo(Mip16Index.HashTagAddr(Mip16Index.TagTraceTo, toBytes)));
+                Assert.That(cdnSelClauses, Is.Not.Null);
+                Assert.That(cdnSelClauses![0][0], Is.EqualTo(Mip16Index.HashTagAddr(Mip16Index.TagTraceTo, toBytes)));
+            }
         }
         finally
         {
