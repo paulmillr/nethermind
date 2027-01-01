@@ -8,6 +8,7 @@ using Nethermind.Api;
 using Nethermind.Blockchain;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
+using Nethermind.Blockchain.Synchronization;
 using Nethermind.Facade.Filters;
 using Nethermind.Config;
 using Nethermind.Consensus.Processing;
@@ -164,7 +165,8 @@ public class RpcModules(IJsonRpcConfig jsonRpcConfig) : Module
                 ctx.ResolveOptional<IEthCapabilitiesProvider>(),
                 startBackground: true,
                 logManager: ctx.ResolveOptional<ILogManager>(),
-                syncProgressResolver: ctx.ResolveOptional<ISyncProgressResolver>()));
+                syncProgressResolver: ctx.ResolveOptional<ISyncProgressResolver>(),
+                syncConfig: ctx.ResolveOptional<ISyncConfig>()));
         }
     }
 

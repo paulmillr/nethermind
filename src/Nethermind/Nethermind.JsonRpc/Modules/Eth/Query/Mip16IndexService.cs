@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Autofac.Features.AttributeFilters;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
+using Nethermind.Blockchain.Synchronization;
 using Nethermind.Blockchain.Tracing.ParityStyle;
 using Nethermind.Core;
 using Nethermind.Core.Crypto;
@@ -39,6 +40,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private readonly IStoredTraceSource? _traceSource;
     private readonly IEthCapabilitiesProvider? _capabilitiesProvider;
     private readonly ISyncProgressResolver? _syncProgressResolver;
+    private readonly ISyncConfig? _syncConfig;
     private readonly ILogger _logger;
     private readonly object _syncLock = new();
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -64,7 +66,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IEthCapabilitiesProvider? capabilitiesProvider = null,
         bool startBackground = true,
         ILogManager? logManager = null,
-        ISyncProgressResolver? syncProgressResolver = null)
+        ISyncProgressResolver? syncProgressResolver = null,
+        ISyncConfig? syncConfig = null)
         : this(
             dir,
             blockFinder,
@@ -74,6 +77,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             traceSource,
             capabilitiesProvider,
             syncProgressResolver,
+            syncConfig,
             startBackground,
             logManager)
     {
@@ -89,7 +93,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         bool startTimer = false,
         ILogManager? logManager = null,
         IEthCapabilitiesProvider? capabilitiesProvider = null,
-        ISyncProgressResolver? syncProgressResolver = null)
+        ISyncProgressResolver? syncProgressResolver = null,
+        ISyncConfig? syncConfig = null)
         : this(
             dir,
             blockFinder,
@@ -99,6 +104,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             traceSource,
             capabilitiesProvider,
             syncProgressResolver,
+            syncConfig,
             startBackground: startTimer,
             logManager)
     {
@@ -113,6 +119,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IStoredTraceSource? traceSource,
         IEthCapabilitiesProvider? capabilitiesProvider,
         ISyncProgressResolver? syncProgressResolver,
+        ISyncConfig? syncConfig,
         bool startBackground,
         ILogManager? logManager)
     {
@@ -124,6 +131,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         _traceSource = traceSource;
         _capabilitiesProvider = capabilitiesProvider;
         _syncProgressResolver = syncProgressResolver;
+        _syncConfig = syncConfig;
         _logger = (logManager ?? LimboLogs.Instance).GetClassLogger<Mip16IndexService>();
         if (startBackground)
         {
@@ -309,15 +317,36 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 _blockFinder.GetLowestBlock(),
                 Math.Max(caps?.Blocks.OldestBlock ?? 0UL, caps?.Receipts.OldestBlock ?? 0UL));
 
+            // Only wait on fast-sync ancient feeds when synchronization can actually run; with SynchronizationEnabled=false,
+            // BodiesSyncFeed/ReceiptsSyncFeed never initialize their barriers and report IsFinished=false forever.
+            bool syncCanRun = _syncConfig?.SynchronizationEnabled ?? true;
+            bool ancientHistoryPending = syncCanRun && (_syncProgressResolver is not null
+                ? !_syncProgressResolver.IsFastBlocksBodiesFinished() || !_syncProgressResolver.IsFastBlocksReceiptsFinished()
+                : caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled));
+
+            // When an ancient feed was intentionally skipped (e.g. FastSync with DownloadReceiptsInFastSync=false),
+            // blocks at or below the sync pivot will never receive receipts; treat pivot + 1 as an authoritative floor
+            // for non-empty indexes while never skipping transient gaps above the pivot.
+            bool hasSkippedAncientFeed = !ancientHistoryPending &&
+                ((caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled)) ||
+                 (_syncConfig is { FastSync: true } && (!_syncConfig.DownloadBodiesInFastSync || !_syncConfig.DownloadReceiptsInFastSync)));
+            ulong skippedPivot = _syncProgressResolver?.SyncPivot.BlockNumber is > 0 and var sp
+                ? sp
+                : (_syncConfig?.PivotNumber ?? 0UL);
+            ulong skippedFeedFloor = hasSkippedAncientFeed && skippedPivot > 0 && skippedPivot < ulong.MaxValue
+                ? skippedPivot + 1
+                : 0UL;
+            ulong effectiveRetainedFloor = Math.Max(retainedFloor, skippedFeedFloor);
+
             bool dirty = false;
             // If rolling pruning already removed the canonical header at our indexed tip, restart at the retained floor
             // before Reconcile fails looking up that pruned header.
             if (eng.IndexedRange() is { } preRng &&
-                preRng.hi < retainedFloor &&
-                retainedFloor <= headNum &&
+                preRng.hi < effectiveRetainedFloor &&
+                effectiveRetainedFloor <= headNum &&
                 _blockFinder.FindHeader(preRng.hi) is null)
             {
-                ulong restartAt = FindReadyFloor(retainedFloor);
+                ulong restartAt = FindReadyFloor(effectiveRetainedFloor);
                 if (restartAt <= headNum)
                 {
                     eng.ResetToStart(restartAt);
@@ -328,13 +357,6 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             (ulong lo, ulong hi)? prevRng = eng.IndexedRange();
             ulong nextNum = eng.Reconcile(headNum, n => _blockFinder.FindHeader(n)?.Hash?.Bytes.ToArray());
             if (eng.IndexedRange() != prevRng) dirty = true;
-
-            // Distinguish an intentionally skipped ancient feed (e.g. FastSync with DownloadReceiptsInFastSync=false,
-            // where SyncProgressResolver reports finished even though EthCapabilities keeps Receipts.Disabled=true)
-            // from an active descending ancient download.
-            bool ancientHistoryPending = _syncProgressResolver is not null
-                ? !_syncProgressResolver.IsFastBlocksBodiesFinished() || !_syncProgressResolver.IsFastBlocksReceiptsFinished()
-                : caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled);
 
             // Gate destructive backfill on completion of enabled ancient downloads so active descending feeds
             // do not repeatedly wipe and rebuild the indexed suffix on every sync tick.
@@ -361,7 +383,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 if (curRng is null)
                 {
                     // Defer initial anchoring only while enabled ancient downloads are still in progress;
-                    // if ancient receipts are intentionally skipped, start at the verified retained suffix.
+                    // if ancient receipts are intentionally skipped or sync is disabled, start at the verified retained suffix.
                     if (ancientHistoryPending)
                         return;
 
@@ -375,11 +397,11 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
                 else
                 {
-                    // If pruning permanently moved past nextNum on a non-empty index, restart from the retained floor
-                    // instead of stalling forever on the pruned gap. Transient misses above retainedFloor still retry.
-                    if (nextNum < retainedFloor && retainedFloor <= headNum && !BlockReady(nextNum))
+                    // If pruning or an intentionally skipped ancient feed permanently left nextNum unreadable on a
+                    // non-empty index, restart from the retained/post-pivot floor. Transient misses above it still retry.
+                    if (nextNum < effectiveRetainedFloor && effectiveRetainedFloor <= headNum && !BlockReady(nextNum))
                     {
-                        ulong restartAt = FindReadyFloor(retainedFloor);
+                        ulong restartAt = FindReadyFloor(effectiveRetainedFloor);
                         if (restartAt <= headNum)
                         {
                             eng.ResetToStart(restartAt);
@@ -398,6 +420,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                     // Require complete receipts before committing so log queries never silently miss entries.
                     if (block.Transactions.Length > 0 && (receipts is null || receipts.Length != block.Transactions.Length)) break;
                     List<Mip16Index.Posting> posts = ExtractPostings(block, receipts, out bool tracedOk);
+                    if (_shutdownCts.IsCancellationRequested) break;
                     Hash256? blockHash = block.Hash ?? block.Header.Hash;
                     Hash256? curCanon = _blockFinder.FindHeader(n)?.Hash;
                     if (blockHash is null || curCanon is null || curCanon != blockHash) break;
@@ -540,7 +563,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                     tracedOk = frameCount > 0;
                 }
             }
-            catch (Exception e) when (e is ResourceNotFoundException or TraceDataLimitExceededException or QueryBudgetExceededException or OperationCanceledException)
+            catch (Exception e) when (e is ResourceNotFoundException or TraceDataLimitExceededException or QueryBudgetExceededException
+                || (e is OperationCanceledException && !_shutdownCts.IsCancellationRequested))
             {
                 posts.RemoveRange(tracePostStart, posts.Count - tracePostStart);
                 tracedOk = false;

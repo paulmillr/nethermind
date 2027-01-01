@@ -15,6 +15,7 @@ using Autofac;
 using Nethermind.Blockchain;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
+using Nethermind.Blockchain.Synchronization;
 using Nethermind.Blockchain.Tracing.ParityStyle;
 using Nethermind.Core;
 using Nethermind.Core.Crypto;
@@ -32,6 +33,7 @@ using Nethermind.Int256;
 using Nethermind.JsonRpc.Modules.Eth;
 using Nethermind.JsonRpc.Modules.Eth.Query;
 using Nethermind.Logging;
+using Nethermind.Synchronization.FastBlocks;
 using Nethermind.Synchronization.ParallelSync;
 using NSubstitute;
 using NUnit.Framework;
@@ -1569,6 +1571,204 @@ public class Mip16IndexTests
             receiptsFinished = true;
             descSvc.SyncToHead();
             Assert.That(descSvc.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_SyncDisabledFastSyncRestart_StartsWithRealSyncProgressResolver()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        for (int b = 0; b < 3; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        // Real SyncProgressResolver with FastSync=true, nonzero pivot, DownloadBodiesInFastSync=true, SynchronizationEnabled=false,
+        // and an uninitialized BodiesSyncFeed (IsFinished == false). Empty index must NOT wait forever when sync cannot run.
+        SyncConfig syncConfig = new()
+        {
+            SynchronizationEnabled = false,
+            FastSync = true,
+            PivotNumber = 2,
+            DownloadBodiesInFastSync = true,
+            DownloadReceiptsInFastSync = true,
+        };
+        IBarrierSyncFeed<BodiesSyncBatch> bodiesFeed = Substitute.For<IBarrierSyncFeed<BodiesSyncBatch>>();
+        bodiesFeed.IsFinished.Returns(false);
+        IBarrierSyncFeed<ReceiptsSyncBatch> receiptsFeed = Substitute.For<IBarrierSyncFeed<ReceiptsSyncBatch>>();
+        receiptsFeed.IsFinished.Returns(false);
+        IBarrierSyncFeed<BlockAccessListsSyncBatch> balFeed = Substitute.For<IBarrierSyncFeed<BlockAccessListsSyncBatch>>();
+        balFeed.IsFinished.Returns(false);
+
+        IBlockTree pivotTree = Substitute.For<IBlockTree>();
+        pivotTree.SyncPivot.Returns((2UL, chain.BlockTree.FindHeader(2UL)?.Hash));
+        SyncProgressResolver realResolver = new(
+            pivotTree,
+            Substitute.For<IFullStateFinder>(),
+            syncConfig,
+            bodiesFeed,
+            receiptsFeed,
+            balFeed);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-syncoff-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            Assert.That(realResolver.IsFastBlocksBodiesFinished(), Is.False);
+            using Mip16IndexService svc = new(
+                dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null,
+                startTimer: false, syncProgressResolver: realResolver, syncConfig: syncConfig);
+            svc.SyncToHead();
+            Assert.That(svc.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_NonEmptyIndex_RecoversAcrossSkippedAncientReceiptPivotWithoutSkippingTransientGaps()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong initialHead = firstTxBlk;        // initially indexed [1..firstTxBlk]
+        ulong pivot = firstTxBlk + 2;          // skipped ancient receipts through pivot; receipts available from pivot + 1 onward
+        ulong suffixStart = pivot + 1;
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-skipreopen-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // 1. Seed a non-empty index up through initialHead.
+            IBlockFinder initialFinder = Substitute.For<IBlockFinder>();
+            initialFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(initialHead));
+            initialFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            initialFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+            using (Mip16IndexService seed = new(dir, initialFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
+            }
+
+            // 2. Reopen against a fast-synced DB with bodies from 1, pivot, skipped ancient receipts (Receipts.Disabled=true),
+            // and receipts only from suffixStart onward (plus a transient miss at head on first pass).
+            bool transientHeadMiss = true;
+            IReceiptFinder skippedReceipts = Substitute.For<IReceiptFinder>();
+            skippedReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                if ((ulong)blk.Number <= pivot && blk.Transactions.Length != 0)
+                    return [];
+                if (transientHeadMiss && (ulong)blk.Number == head && blk.Transactions.Length != 0)
+                    return [];
+                return fullReceipts.Get(blk);
+            });
+
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, head),
+                new ResourceAvailability(true),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, head)));
+            ISyncProgressResolver syncResolver = Substitute.For<ISyncProgressResolver>();
+            syncResolver.IsFastBlocksBodiesFinished().Returns(true);
+            syncResolver.IsFastBlocksReceiptsFinished().Returns(true);
+            syncResolver.SyncPivot.Returns((pivot, chain.BlockFinder.FindHeader(pivot)?.Hash));
+            SyncConfig syncConfig = new() { FastSync = true, PivotNumber = pivot, DownloadBodiesInFastSync = true, DownloadReceiptsInFastSync = false };
+
+            using Mip16IndexService reopened = new(
+                dir, chain.BlockFinder, chain.Bridge, skippedReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps, syncProgressResolver: syncResolver, syncConfig: syncConfig);
+
+            // Must skip across the permanently skipped pivot [initialHead+1..pivot] to suffixStart,
+            // stop at the transient head miss without discarding suffixStart, and finish head once it appears.
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head - 1)));
+
+            // Calling SyncToHead again while head is transiently missing must keep [suffixStart..head-1].
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head - 1)));
+
+            transientHeadMiss = false;
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class BlockingTraceSource(IStoredTraceSource inner, ulong blockToWaitOn, ManualResetEventSlim entered) : IStoredTraceSource
+    {
+        public IEnumerable<(BlockHeader Header, IReadOnlyList<ParityLikeTxTrace> Traces)> Read(
+            ulong low, ulong high, bool descending, IReadOnlyList<Address> addresses, CancellationToken cancellationToken)
+        {
+            if (low == blockToWaitOn && high == blockToWaitOn)
+            {
+                entered.Set();
+                cancellationToken.WaitHandle.WaitOne(5_000);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return inner.Read(low, high, descending, addresses, cancellationToken);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_StopAsyncCancellingTraceRead_DoesNotCommitUntracedBlock()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 2; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(10).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        IReceiptFinder receipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+        MockTraceSource realTraces = new(chain);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-stoptrace-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using ManualResetEventSlim entered = new(false);
+            BlockingTraceSource blockingTraces = new(realTraces, head, entered);
+
+            using (Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, blockingTraces, startTimer: true))
+            {
+                Assert.That(entered.Wait(5_000), Is.True, "background sync should reach the trace read for head");
+                await svc.StopAsync();
+            }
+
+            // Reopen with normal traces: head must NOT have been committed with tracedOk=false during shutdown.
+            using Mip16IndexService reopened = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, realTraces, startTimer: false);
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, head - 1)));
+            reopened.SyncToHead();
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+                Assert.That(reopened.Covers(firstTxBlk, head, needTraces: true), Is.True);
+            }
         }
         finally
         {
