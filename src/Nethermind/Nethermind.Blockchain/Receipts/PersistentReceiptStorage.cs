@@ -1728,9 +1728,12 @@ namespace Nethermind.Blockchain.Receipts
         }
 
         [SkipLocalsInit]
-        public bool HasBlock(ulong blockNumber, Hash256 blockHash)
+        public bool HasBlock(ulong blockNumber, Hash256 blockHash) =>
+            _receiptsCache.Contains(blockHash) || HasDurableBlock(blockNumber, blockHash);
+
+        [SkipLocalsInit]
+        public bool HasDurableBlock(ulong blockNumber, Hash256 blockHash)
         {
-            if (_receiptsCache.Contains(blockHash)) return true;
             if (_pendingReceipts?.Contains(blockHash) == true) return true;
 
             Span<byte> blockNumPrefixed = stackalloc byte[40];
