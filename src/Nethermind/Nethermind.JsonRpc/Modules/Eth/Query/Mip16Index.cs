@@ -4301,6 +4301,7 @@ internal static unsafe partial class Mip16Index
                                         SaveAnchor(_dir, b, exp);
                                         _anchor = new Anchor(b, [.. exp]);
                                     }
+                                    if (b == headNum && b < hi) return NextBlockLocked();
                                     if (b < hi) RollbackToLocked(b, true);
                                     return b + 1;
                                 }

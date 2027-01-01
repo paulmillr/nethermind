@@ -454,6 +454,10 @@ public class Mip16IndexTests
                     Assert.That(xfers, Is.EqualTo(exp));
                 }
 
+                // A lagging head at the matching snapshot anchor must preserve both the sealed suffix (5..6) and live log (7..8).
+                Assert.That(eng.Reconcile(4, GetHash), Is.EqualTo(9UL));
+                Assert.That(eng.IndexedRange(), Is.EqualTo((0UL, 8UL)));
+
                 hashes[5] = TestHash(5, 2);
                 Assert.That(eng.Reconcile(5, GetHash), Is.EqualTo(5UL));
                 Assert.That(eng.IndexedRange(), Is.EqualTo((0UL, 4UL)));
