@@ -4262,6 +4262,13 @@ internal static unsafe partial class Mip16Index
                             byte[] canon = getHash(b) ?? throw new IOException($"canonical hash unavailable at block {b}");
                             if (canon.AsSpan().SequenceEqual(_live.GetBlock(b)!.Ref.Hash))
                             {
+                                if (b == headNum && b < hi)
+                                {
+                                    // Head temporarily lies inside the live log with a matching canonical hash;
+                                    // preserve the indexed tail instead of truncating and rebuilding it.
+                                    HealAnchorLocked(hasHb, hb);
+                                    return NextBlockLocked();
+                                }
                                 if (b < hi) RollbackToLocked(b, true);
                                 HealAnchorLocked(hasHb, hb);
                                 return b + 1;

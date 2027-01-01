@@ -561,15 +561,55 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
                 else
                 {
+                    bool HasReadableNonEmptyFrom(ulong startBn)
+                    {
+                        for (ulong bn = startBn; bn <= headNum; bn++)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return false;
+                            if (fastReceiptStorage is not null)
+                            {
+                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                                if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                                if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
+                                    return fastReceiptStorage.HasBlock(bn, hdr.Hash!);
+                            }
+                            else if (_receiptFinder is RegeneratingReceiptFinder && _receiptStorage is not null)
+                            {
+                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                                if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
+                                if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
+                                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
+                            }
+                            else
+                            {
+                                Block? b = _blockFinder.FindBlock(bn);
+                                if (b is null) return false;
+                                if (b.Transactions.Length != 0)
+                                {
+                                    try
+                                    {
+                                        return _receiptFinder.Get(b).Length == b.Transactions.Length;
+                                    }
+                                    catch (ResourceNotFoundException)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }
+
                     bool didReset = false;
                     // If pruning or an intentionally skipped ancient feed permanently left nextNum unreadable on a
                     // non-empty index, discover the actual retained suffix without jumping past a transiently missing
-                    // boundary block (e.g. first post-pivot block when head = suffixStart + 1 is readable).
+                    // boundary block (e.g. first post-pivot block when head = suffixStart + 1 is readable) or
+                    // dropping a useful prefix for an empty-only tip.
                     if (nextNum < effectiveRetainedFloor && !BlockReady(nextNum))
                     {
                         ulong searchFrom = Math.Max(nextNum, retainedFloor);
                         ulong restartAt = FindReadyFloor(searchFrom, effectiveRetainedFloor);
-                        if (restartAt <= headNum && restartAt <= effectiveRetainedFloor)
+                        if (restartAt <= headNum && restartAt <= effectiveRetainedFloor && HasReadableNonEmptyFrom(restartAt))
                         {
                             eng.ResetToStart(restartAt);
                             nextNum = restartAt;
@@ -621,13 +661,16 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                                         restartAt--;
                                     }
 
-                                    eng.ResetToStart(restartAt);
-                                    nextNum = restartAt;
-                                    dirty = true;
-                                    didReset = true;
-                                    _lastBackfillHole = restartAt > 0 ? restartAt - 1 : null;
-                                    _stuckNextNum = null;
-                                    _stuckTicks = 0;
+                                    if (HasReadableNonEmptyFrom(restartAt))
+                                    {
+                                        eng.ResetToStart(restartAt);
+                                        nextNum = restartAt;
+                                        dirty = true;
+                                        didReset = true;
+                                        _lastBackfillHole = restartAt > 0 ? restartAt - 1 : null;
+                                        _stuckNextNum = null;
+                                        _stuckTicks = 0;
+                                    }
                                 }
                             }
                         }
