@@ -1105,7 +1105,9 @@ public class Mip16IndexTests
             using Mip16IndexService svc = new(dir, chain.BlockFinder, chain.Bridge, receipts, chain.SpecProvider, null, startTimer: false);
             svc.SyncToHead();
 
-            // Custom logFinder returns 0 logs for bFalsePos (completed empty candidate) and stalls/cancels on bCancel.
+            // Custom logFinder returns 0 logs for bFalsePos (completed empty candidate) and expires the controllable
+            // scan budget deterministically once execution reaches bCancel, avoiding any wall-clock timer race.
+            CancellationTokenSource scanBudget = new();
             ILogFinder logFinder = Substitute.For<ILogFinder>();
             logFinder.FindLogs(Arg.Any<LogFilter>(), Arg.Any<BlockHeader>(), Arg.Any<BlockHeader>(), Arg.Any<CancellationToken>())
                 .Returns(ci =>
@@ -1114,7 +1116,7 @@ public class Mip16IndexTests
                     CancellationToken ct = ci.ArgAt<CancellationToken>(3);
                     if ((ulong)fromHdr.Number == bCancel)
                     {
-                        ct.WaitHandle.WaitOne(2_000);
+                        scanBudget.Cancel();
                         ct.ThrowIfCancellationRequested();
                     }
                     return Enumerable.Empty<FilterLog>();
@@ -1128,9 +1130,12 @@ public class Mip16IndexTests
                 chain.Container.Resolve<FilterStore>(),
                 chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
                 chain.SpecProvider,
-                new JsonRpcConfig { Timeout = 120 },
+                new JsonRpcConfig { Timeout = -1 },
                 chain.Container.Resolve<ILogIndexStorage>(),
-                mip16Index: svc);
+                mip16Index: svc)
+            {
+                ScanBudgetFactory = () => scanBudget,
+            };
             IQueryRpcModule mod = impl;
 
             string raw = await RpcTest.TestSerializedRequest(mod, "eth_queryLogs", new
@@ -1140,21 +1145,25 @@ public class Mip16IndexTests
                 filter = new { topics = new object?[] { topicA, null } }
             });
             JsonNode parsed = JsonNode.Parse(raw)!;
-            Assert.That(parsed["error"], Is.Null, $"expected partial page cursor, got: {raw}");
-            string lastHex = parsed["result"]!["cursorBlock"]!["number"]!.GetValue<string>();
-            Assert.That(Convert.ToUInt64(lastHex, 16), Is.EqualTo(bFalsePos));
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(parsed["error"], Is.Null, $"expected partial page cursor, got: {raw}");
+                string lastHex = parsed["result"]!["cursorBlock"]!["number"]!.GetValue<string>();
+                Assert.That(Convert.ToUInt64(lastHex, 16), Is.EqualTo(bFalsePos));
+            }
 
             // Also verify empty prefix cursor is preserved when the very first candidate cancels.
+            CancellationTokenSource prefixScanBudget = new();
             ILogFinder cancelOnFirst = Substitute.For<ILogFinder>();
             cancelOnFirst.FindLogs(Arg.Any<LogFilter>(), Arg.Any<BlockHeader>(), Arg.Any<BlockHeader>(), Arg.Any<CancellationToken>())
                 .Returns(ci =>
                 {
                     CancellationToken ct = ci.ArgAt<CancellationToken>(3);
-                    ct.WaitHandle.WaitOne(2_000);
+                    prefixScanBudget.Cancel();
                     ct.ThrowIfCancellationRequested();
                     return Enumerable.Empty<FilterLog>();
                 });
-            IQueryRpcModule prefixMod = new QueryRpcModule(
+            QueryRpcModule prefixImpl = new(
                 chain.BlockFinder,
                 chain.Bridge,
                 receipts,
@@ -1162,9 +1171,13 @@ public class Mip16IndexTests
                 chain.Container.Resolve<FilterStore>(),
                 chain.Container.ResolveOptional<IBlockForRpcFactory>() ?? new BlockForRpcFactory(chain.BlockFinder, NullBlockTimestampMsProvider.Instance),
                 chain.SpecProvider,
-                new JsonRpcConfig { Timeout = 120 },
+                new JsonRpcConfig { Timeout = -1 },
                 chain.Container.Resolve<ILogIndexStorage>(),
-                mip16Index: svc);
+                mip16Index: svc)
+            {
+                ScanBudgetFactory = () => prefixScanBudget,
+            };
+            IQueryRpcModule prefixMod = prefixImpl;
 
             string prefixRaw = await RpcTest.TestSerializedRequest(prefixMod, "eth_queryLogs", new
             {
