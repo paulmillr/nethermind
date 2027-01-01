@@ -243,16 +243,23 @@ public class Mip16IndexTests
                 ulong next = eng.Reconcile(11, n => hashes.GetValueOrDefault(n));
                 Assert.That(next, Is.LessThanOrEqualTo(11UL));
                 eng.VerifyIntegrity();
+                eng.PushBlock(TestEvent(next, 2, hashes[next - 1], true, 5, [new(k, 0)]));
             }
 
-            foreach (string lp in Directory.EnumerateFiles(dir, "live.*.log"))
+            string[] liveFiles = [.. Directory.EnumerateFiles(dir, "live.*.log")];
+            Assert.That(liveFiles, Is.Not.Empty);
+            foreach (string lp in liveFiles)
             {
                 using FileStream fs = new(lp, FileMode.Append, FileAccess.Write);
                 fs.Write([1, 1, 0, 0, 0xde, 0xad]);
             }
             using (Mip16Index.Engine eng2 = Mip16Index.Engine.Open(dir, 1))
             {
-                Assert.That(eng2.IndexedRange(), Is.Not.Null);
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(eng2.Recovered, Is.True);
+                    Assert.That(eng2.IndexedRange(), Is.EqualTo((1UL, 10UL)));
+                }
                 eng2.VerifyIntegrity();
             }
             Assert.That(File.ReadAllText(unrelated), Is.EqualTo("do not touch"));
@@ -892,27 +899,31 @@ public class Mip16IndexTests
         try
         {
             Dictionary<ulong, byte[]> hashes = [];
-            for (ulong b = 0; b <= 6; b++) hashes[b] = TestHash(b, 1);
+            for (ulong b = 0; b <= 8; b++) hashes[b] = TestHash(b, 1);
             byte[]? GetHash(ulong n) => hashes.GetValueOrDefault(n);
 
+            // Seal two segments: 1..4 and 5..8.
             using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 4, unfinalizedWindow: 0);
-            for (ulong b = 1; b <= 4; b++)
+            for (ulong b = 1; b <= 8; b++)
                 eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 1, []));
             eng.FlushSealed();
-            Assert.That(eng.SegmentCount, Is.EqualTo(1));
+            Assert.That(eng.SegmentCount, Is.EqualTo(2));
 
-            // Temporary lagging head inside the sealed segment whose canonical hash matches must NOT drop it.
-            ulong next = eng.Reconcile(2, GetHash);
-            using (Assert.EnterMultipleScope())
+            // Head at 0 (< _startBlock), 3 (inside seg 1), and 4 (exact seg 1 boundary) with matching hashes must preserve both segments.
+            foreach (ulong laggingHead in new[] { 0UL, 3UL, 4UL })
             {
-                Assert.That(next, Is.EqualTo(5UL));
-                Assert.That(eng.SegmentCount, Is.EqualTo(1));
-                Assert.That(eng.IndexedRange(), Is.EqualTo((1UL, 4UL)));
+                ulong next = eng.Reconcile(laggingHead, GetHash);
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(next, Is.EqualTo(9UL), $"head={laggingHead}");
+                    Assert.That(eng.SegmentCount, Is.EqualTo(2), $"head={laggingHead}");
+                    Assert.That(eng.IndexedRange(), Is.EqualTo((1UL, 8UL)), $"head={laggingHead}");
+                }
             }
 
-            // Divergent canonical hash inside the sealed segment MUST roll it back.
-            hashes[2] = TestHash(2, 9);
-            ulong afterFork = eng.Reconcile(2, GetHash);
+            // Divergent canonical hash at boundary 4 MUST roll back.
+            hashes[4] = TestHash(4, 9);
+            ulong afterFork = eng.Reconcile(4, GetHash);
             using (Assert.EnterMultipleScope())
             {
                 Assert.That(afterFork, Is.EqualTo(1UL));
@@ -1710,6 +1721,276 @@ public class Mip16IndexTests
             transientHeadMiss = false;
             reopened.SyncToHead();
             Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_SkippedAncientReceipts_AdvancedResolverPivotAndTransientSuffixStartMiss()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 6; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong initialHead = firstTxBlk;        // indexed [1..initialHead]
+        ulong originalPivot = firstTxBlk + 2;  // ancient receipts skipped through originalPivot
+        ulong suffixStart = originalPivot + 1; // receipts actually start at suffixStart
+        ulong advancedPivot = head - 1;        // SyncProgressResolver.SyncPivot moved past originalPivot
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-advpivot-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            IBlockFinder initialFinder = Substitute.For<IBlockFinder>();
+            initialFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(initialHead));
+            initialFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            initialFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+
+            // Case 1: Resolver SyncPivot has advanced to advancedPivot (> originalPivot), while receipts start at suffixStart.
+            // Recovery must discover the actual receipt boundary suffixStart instead of jumping to advancedPivot + 1.
+            string dirAdv = Path.Combine(dir, "adv");
+            using (Mip16IndexService seed = new(dirAdv, initialFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
+            }
+
+            IReceiptFinder receiptsFromSuffix = Substitute.For<IReceiptFinder>();
+            receiptsFromSuffix.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                if ((ulong)blk.Number <= originalPivot && blk.Transactions.Length != 0) return [];
+                return fullReceipts.Get(blk);
+            });
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, head),
+                new ResourceAvailability(true),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, head)));
+            ISyncProgressResolver advResolver = Substitute.For<ISyncProgressResolver>();
+            advResolver.IsFastBlocksBodiesFinished().Returns(true);
+            advResolver.IsFastBlocksReceiptsFinished().Returns(true);
+            advResolver.SyncPivot.Returns((advancedPivot, chain.BlockFinder.FindHeader(advancedPivot)?.Hash));
+            SyncConfig advConfig = new() { FastSync = true, PivotNumber = originalPivot, DownloadBodiesInFastSync = true, DownloadReceiptsInFastSync = false };
+
+            using (Mip16IndexService reopened = new(
+                dirAdv, chain.BlockFinder, chain.Bridge, receiptsFromSuffix, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps, syncProgressResolver: advResolver, syncConfig: advConfig))
+            {
+                reopened.SyncToHead();
+                Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+            }
+
+            // Case 2: Transient miss at suffixStart (= pivot + 1) while head (= suffixStart + 1) is readable.
+            // Must retry suffixStart without ResetToStart(head), then index [suffixStart..head] once suffixStart becomes readable.
+            ulong narrowHead = suffixStart + 1;
+            string dirTrans = Path.Combine(dir, "trans");
+            using (Mip16IndexService seed = new(dirTrans, initialFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
+            }
+
+            IBlockFinder narrowFinder = Substitute.For<IBlockFinder>();
+            narrowFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(narrowHead));
+            narrowFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= narrowHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            narrowFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= narrowHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+
+            bool transientSuffixMiss = true;
+            IReceiptFinder transientReceipts = Substitute.For<IReceiptFinder>();
+            transientReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                if ((ulong)blk.Number <= originalPivot && blk.Transactions.Length != 0) return [];
+                if (transientSuffixMiss && (ulong)blk.Number == suffixStart && blk.Transactions.Length != 0) return [];
+                return fullReceipts.Get(blk);
+            });
+            ISyncProgressResolver exactResolver = Substitute.For<ISyncProgressResolver>();
+            exactResolver.IsFastBlocksBodiesFinished().Returns(true);
+            exactResolver.IsFastBlocksReceiptsFinished().Returns(true);
+            exactResolver.SyncPivot.Returns((originalPivot, chain.BlockFinder.FindHeader(originalPivot)?.Hash));
+            IEthCapabilitiesProvider narrowCaps = Substitute.For<IEthCapabilitiesProvider>();
+            narrowCaps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(narrowHead, chain.BlockFinder.FindHeader(narrowHead)!.Hash!),
+                new ResourceAvailability(false, narrowHead),
+                new ResourceAvailability(true),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, narrowHead)));
+
+            using (Mip16IndexService reopened = new(
+                dirTrans, narrowFinder, chain.Bridge, transientReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: narrowCaps, syncProgressResolver: exactResolver, syncConfig: advConfig))
+            {
+                reopened.SyncToHead();
+                Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)), "must not discard earlier range and jump past transiently missing suffixStart");
+
+                transientSuffixMiss = false;
+                reopened.SyncToHead();
+                Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, narrowHead)));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_ActiveDescendingDownloadAboveIndexedTip_DoesNotDiscardExistingIndex()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong indexedTip = firstTxBlk + 1; // index covers 1..indexedTip
+        ulong feedCursor = head - 1;       // descending receipt feed has reached head - 1 (> indexedTip)
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-descwait-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            IBlockFinder seedFinder = Substitute.For<IBlockFinder>();
+            seedFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(indexedTip));
+            seedFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= indexedTip ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            seedFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= indexedTip ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+            using (Mip16IndexService seed = new(dir, seedFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, indexedTip)));
+            }
+
+            bool feedFinished = false;
+            IReceiptFinder downloadingReceipts = Substitute.For<IReceiptFinder>();
+            downloadingReceipts.Get(Arg.Any<Block>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                if (!feedFinished && (ulong)blk.Number > indexedTip && (ulong)blk.Number < feedCursor && blk.Transactions.Length != 0)
+                    return [];
+                return fullReceipts.Get(blk);
+            });
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(_ => new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, head),
+                new ResourceAvailability(false, feedFinished ? 1UL : feedCursor),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, head)));
+            ISyncProgressResolver resolver = Substitute.For<ISyncProgressResolver>();
+            resolver.IsFastBlocksBodiesFinished().Returns(true);
+            resolver.IsFastBlocksReceiptsFinished().Returns(_ => feedFinished);
+
+            using Mip16IndexService reopened = new(
+                dir, chain.BlockFinder, chain.Bridge, downloadingReceipts, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps, syncProgressResolver: resolver);
+
+            // While descending download is still above indexedTip, existing [1..indexedTip] must NOT be discarded.
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, indexedTip)));
+
+            // Once feed finishes, indexing resumes from indexedTip + 1 to head without losing 1..indexedTip.
+            feedFinished = true;
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_DeriveFromState_RecoversWhenParentStateWindowAdvances()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong initialHead = firstTxBlk;
+        ulong stateFloor = firstTxBlk + 2; // parent states below stateFloor expired; blocks >= stateFloor + 1 can regenerate
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-stateexp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // Seed a non-empty index up through initialHead.
+            IBlockFinder seedFinder = Substitute.For<IBlockFinder>();
+            seedFinder.Head.Returns(_ => chain.BlockFinder.FindBlock(initialHead));
+            seedFinder.FindHeader(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindHeader(ci.Arg<ulong>()) : null);
+            seedFinder.FindBlock(Arg.Any<ulong>()).Returns(ci => ci.Arg<ulong>() <= initialHead ? chain.BlockFinder.FindBlock(ci.Arg<ulong>()) : null);
+            using (Mip16IndexService seed = new(dir, seedFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((1UL, initialHead)));
+            }
+
+            // Simulate Receipt.DeriveFromState: no stored receipt bodies for blocks > initialHead,
+            // no body pruning (Blocks.OldestBlock = 0), and rolling flat history pruned below stateFloor.
+            IReceiptStorage omittedStorage = Substitute.For<IReceiptStorage>();
+            omittedStorage.Get(Arg.Any<Block>(), Arg.Any<bool>(), Arg.Any<bool>()).Returns(ci =>
+            {
+                Block blk = ci.Arg<Block>();
+                // Stored only for blocks whose parent state is retained (standing in for successful regeneration)
+                // while omitted for blocks below stateFloor + 1 so RegeneratingReceiptFinder throws ResourceNotFoundException.
+                return (ulong)blk.Number > stateFloor ? fullReceipts.Get(blk) : [];
+            });
+            Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv> failingEnv =
+                Substitute.For<Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv>>();
+            failingEnv.TryBuildAndOverrideAtTarget(Arg.Any<BlockHeader>(), Arg.Any<Dictionary<Address, AccountOverride>?>(), out Arg.Any<Nethermind.State.OverridableEnv.Scope<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv>?>())
+                .Returns(false);
+            Nethermind.Consensus.Receipts.ReceiptsRegenerator regenerator = new(
+                failingEnv,
+                chain.SpecProvider,
+                new ReceiptsRootCalculator(),
+                chain.Container.Resolve<Nethermind.Crypto.IEthereumEcdsa>(),
+                Nethermind.Consensus.NoPoS.Instance,
+                LimboLogs.Instance);
+            Nethermind.Consensus.Receipts.RegeneratingReceiptFinder regeneratingFinder = new(
+                omittedStorage,
+                omittedStorage,
+                chain.BlockFinder,
+                regenerator);
+
+            Nethermind.Facade.IBlockchainBridge stateBridge = Substitute.For<Nethermind.Facade.IBlockchainBridge>();
+            stateBridge.RecoverTxSender(Arg.Any<Transaction>(), Arg.Any<bool>()).Returns(ci => chain.Bridge.RecoverTxSender(ci.ArgAt<Transaction>(0), ci.ArgAt<bool>(1)));
+            stateBridge.HasFullStateForBlock(Arg.Any<BlockHeader?>()).Returns(ci => ci.Arg<BlockHeader?>() is { } hdr && (ulong)hdr.Number >= stateFloor);
+
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, stateFloor),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, 0UL),
+                new ResourceAvailability(false, stateFloor)));
+
+            using Mip16IndexService reopened = new(
+                dir, chain.BlockFinder, stateBridge, regeneratingFinder, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps);
+
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((stateFloor + 1, head)));
         }
         finally
         {

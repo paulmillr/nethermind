@@ -139,6 +139,11 @@ namespace Nethermind.Blockchain.Receipts
         public event EventHandler<BlockReplacementEventArgs>? NewCanonicalReceipts;
         public event EventHandler<ReceiptsEventArgs>? ReceiptsInserted;
 
+        private long _removalVersion;
+        private int _activeRemovals;
+
+        public long RemovalVersion => Volatile.Read(ref _activeRemovals) > 0 ? -1 : Volatile.Read(ref _removalVersion);
+
         public PersistentReceiptStorage(
             IColumnsDb<ReceiptsColumns> receiptsDb,
             ISpecProvider specProvider,
@@ -1760,18 +1765,28 @@ namespace Nethermind.Blockchain.Receipts
         [SkipLocalsInit]
         private void RemoveReceiptsCore(Block block)
         {
-            // Cancel any queued canonical write for this block so it cannot resurrect the tx-index below. The
-            // block-level entry is the only overlay state, so one removal drops all its txs from the lazy scan.
-            _pendingCanonical.TryRemove(block.Hash!.ValueHash256, out _);
-            if (DropRetainedBody(block.Hash!.ValueHash256)) UpdateRetentionMetrics();
+            Interlocked.Increment(ref _activeRemovals);
+            Interlocked.Increment(ref _removalVersion);
+            try
+            {
+                // Cancel any queued canonical write for this block so it cannot resurrect the tx-index below. The
+                // block-level entry is the only overlay state, so one removal drops all its txs from the lazy scan.
+                _pendingCanonical.TryRemove(block.Hash!.ValueHash256, out _);
+                if (DropRetainedBody(block.Hash!.ValueHash256)) UpdateRetentionMetrics();
 
-            _receiptsCache.Delete(block.Hash);
+                _receiptsCache.Delete(block.Hash);
 
-            Span<byte> blockNumPrefixed = stackalloc byte[40];
-            GetBlockNumPrefixedKey(block.Number, block.Hash, blockNumPrefixed);
-            _receiptsDb.Remove(blockNumPrefixed);
+                Span<byte> blockNumPrefixed = stackalloc byte[40];
+                GetBlockNumPrefixedKey(block.Number, block.Hash, blockNumPrefixed);
+                _receiptsDb.Remove(blockNumPrefixed);
 
-            RemoveBlockTx(block);
+                RemoveBlockTx(block);
+            }
+            finally
+            {
+                Interlocked.Increment(ref _removalVersion);
+                Interlocked.Decrement(ref _activeRemovals);
+            }
         }
 
         public void RemoveReceipts(ulong blockNumber, Hash256 blockHash)
@@ -1789,14 +1804,24 @@ namespace Nethermind.Blockchain.Receipts
         [SkipLocalsInit]
         private void RemoveReceiptsCore(ulong blockNumber, Hash256 blockHash)
         {
-            _pendingCanonical.TryRemove(blockHash.ValueHash256, out _);
-            if (DropRetainedBody(blockHash.ValueHash256)) UpdateRetentionMetrics();
+            Interlocked.Increment(ref _activeRemovals);
+            Interlocked.Increment(ref _removalVersion);
+            try
+            {
+                _pendingCanonical.TryRemove(blockHash.ValueHash256, out _);
+                if (DropRetainedBody(blockHash.ValueHash256)) UpdateRetentionMetrics();
 
-            _receiptsCache.Delete(blockHash);
+                _receiptsCache.Delete(blockHash);
 
-            Span<byte> blockNumPrefixed = stackalloc byte[40];
-            GetBlockNumPrefixedKey(blockNumber, blockHash, blockNumPrefixed);
-            _receiptsDb.Remove(blockNumPrefixed);
+                Span<byte> blockNumPrefixed = stackalloc byte[40];
+                GetBlockNumPrefixedKey(blockNumber, blockHash, blockNumPrefixed);
+                _receiptsDb.Remove(blockNumPrefixed);
+            }
+            finally
+            {
+                Interlocked.Increment(ref _removalVersion);
+                Interlocked.Decrement(ref _activeRemovals);
+            }
         }
 
         /// <summary>Drops the receipts of every block in <c>[fromInclusive, toExclusive)</c> in one operation. The
@@ -1807,28 +1832,38 @@ namespace Nethermind.Blockchain.Receipts
         /// to a range, and clearing it per range would keep it cold for as long as a caller has ranges to hand over.</summary>
         public void RemoveReceiptsRanges(IReadOnlyList<(ulong FromInclusive, ulong ToExclusive)> ranges)
         {
-            bool removedAny = false;
-            foreach ((ulong fromInclusive, ulong toExclusive) in ranges)
+            Interlocked.Increment(ref _activeRemovals);
+            Interlocked.Increment(ref _removalVersion);
+            try
             {
-                // _pendingCanonical is deliberately NOT drained: it is a cancellation ledger, not a cache, so clearing
-                // it would permanently drop the tx-index write of every block queued near the head.
-                if (_pendingReceipts is not null)
+                bool removedAny = false;
+                foreach ((ulong fromInclusive, ulong toExclusive) in ranges)
                 {
-                    _pendingReceipts.RemoveRange(fromInclusive, toExclusive, () => _receiptsDb.DeleteBlockNumberRange(fromInclusive, toExclusive));
-                }
-                else
-                {
-                    _receiptsDb.DeleteBlockNumberRange(fromInclusive, toExclusive);
+                    // _pendingCanonical is deliberately NOT drained: it is a cancellation ledger, not a cache, so clearing
+                    // it would permanently drop the tx-index write of every block queued near the head.
+                    if (_pendingReceipts is not null)
+                    {
+                        _pendingReceipts.RemoveRange(fromInclusive, toExclusive, () => _receiptsDb.DeleteBlockNumberRange(fromInclusive, toExclusive));
+                    }
+                    else
+                    {
+                        _receiptsDb.DeleteBlockNumberRange(fromInclusive, toExclusive);
+                    }
+
+                    removedAny |= fromInclusive < toExclusive;
                 }
 
-                removedAny |= fromInclusive < toExclusive;
+                if (!removedAny) return;
+                _receiptsCache.Clear();
+                foreach ((ulong fromInclusive, ulong toExclusive) in ranges)
+                {
+                    if (fromInclusive < toExclusive) _receiptsDb.ReclaimBlockNumberRange(fromInclusive, toExclusive);
+                }
             }
-
-            if (!removedAny) return;
-            _receiptsCache.Clear();
-            foreach ((ulong fromInclusive, ulong toExclusive) in ranges)
+            finally
             {
-                if (fromInclusive < toExclusive) _receiptsDb.ReclaimBlockNumberRange(fromInclusive, toExclusive);
+                Interlocked.Increment(ref _removalVersion);
+                Interlocked.Decrement(ref _activeRemovals);
             }
         }
 

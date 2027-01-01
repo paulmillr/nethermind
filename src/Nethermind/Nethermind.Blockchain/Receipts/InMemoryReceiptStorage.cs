@@ -22,6 +22,10 @@ namespace Nethermind.Blockchain.Receipts
 
         // A receipt does not reliably carry its height - Insert and EnsureCanonical never set it.
         private readonly ConcurrentDictionary<Hash256AsKey, ulong> _blockNumbers = new();
+        private long _removalVersion;
+        private int _activeRemovals;
+
+        public long RemovalVersion => Volatile.Read(ref _activeRemovals) > 0 ? -1 : Volatile.Read(ref _removalVersion);
 
 #pragma warning disable CS0067
         public event EventHandler<BlockReplacementEventArgs>? NewCanonicalReceipts;
@@ -126,16 +130,26 @@ namespace Nethermind.Blockchain.Receipts
 
         private void RemoveReceipts(Hash256 blockHash)
         {
-            _blockNumbers.TryRemove(blockHash, out _);
-            if (!_receipts.TryRemove(blockHash, out TxReceipt[]? removed)) return;
-
-            foreach (TxReceipt receipt in removed)
+            Interlocked.Increment(ref _activeRemovals);
+            Interlocked.Increment(ref _removalVersion);
+            try
             {
-                // Another block may contain the same transaction and own its index entry.
-                if (receipt.TxHash is not null && _transactions.TryGetValue(receipt.TxHash, out TxReceipt? indexed) && indexed.BlockHash == blockHash)
+                _blockNumbers.TryRemove(blockHash, out _);
+                if (!_receipts.TryRemove(blockHash, out TxReceipt[]? removed)) return;
+
+                foreach (TxReceipt receipt in removed)
                 {
-                    _transactions.TryRemove(new KeyValuePair<Hash256AsKey, TxReceipt>(receipt.TxHash, indexed));
+                    // Another block may contain the same transaction and own its index entry.
+                    if (receipt.TxHash is not null && _transactions.TryGetValue(receipt.TxHash, out TxReceipt? indexed) && indexed.BlockHash == blockHash)
+                    {
+                        _transactions.TryRemove(new KeyValuePair<Hash256AsKey, TxReceipt>(receipt.TxHash, indexed));
+                    }
                 }
+            }
+            finally
+            {
+                Interlocked.Increment(ref _removalVersion);
+                Interlocked.Decrement(ref _activeRemovals);
             }
         }
 

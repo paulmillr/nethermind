@@ -108,6 +108,7 @@ public class RpcModules(IJsonRpcConfig jsonRpcConfig) : Module
             .AddSingleton<IBlockTimestampMsProvider>(NullBlockTimestampMsProvider.Instance)
             .AddSingleton<HashesOnlyBlockReader>()
             .AddSingleton<IBatchConcurrencyStrategy, EthCallBatchConcurrency>()
+            .AddSingleton<QueryReceiptCoverageCache>()
             .RegisterBoundedJsonRpcModule<IQueryRpcModule, AutoRpcModuleFactory<IQueryRpcModule>>(jsonRpcConfig.EthModuleConcurrentInstances ?? Environment.ProcessorCount, jsonRpcConfig.Timeout)
                 .AddScoped<IQueryRpcModule, QueryRpcModule>()
             .RegisterBoundedJsonRpcModule<IEthRpcModule, EthModuleFactory>(jsonRpcConfig.EthModuleConcurrentInstances ?? Environment.ProcessorCount, jsonRpcConfig.Timeout)
@@ -166,7 +167,8 @@ public class RpcModules(IJsonRpcConfig jsonRpcConfig) : Module
                 startBackground: true,
                 logManager: ctx.ResolveOptional<ILogManager>(),
                 syncProgressResolver: ctx.ResolveOptional<ISyncProgressResolver>(),
-                syncConfig: ctx.ResolveOptional<ISyncConfig>()));
+                syncConfig: ctx.ResolveOptional<ISyncConfig>(),
+                stateReader: ctx.ResolveOptional<IStateReader>()));
         }
     }
 

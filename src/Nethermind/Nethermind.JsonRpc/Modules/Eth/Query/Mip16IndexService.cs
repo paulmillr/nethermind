@@ -7,10 +7,12 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac.Features.AttributeFilters;
+using Nethermind.Blockchain;
 using Nethermind.Blockchain.Find;
 using Nethermind.Blockchain.Receipts;
 using Nethermind.Blockchain.Synchronization;
 using Nethermind.Blockchain.Tracing.ParityStyle;
+using Nethermind.Consensus.Receipts;
 using Nethermind.Core;
 using Nethermind.Core.Crypto;
 using Nethermind.Core.ServiceStopper;
@@ -20,6 +22,7 @@ using Nethermind.Evm;
 using Nethermind.Facade;
 using Nethermind.Int256;
 using Nethermind.Logging;
+using Nethermind.State;
 using Nethermind.Synchronization.ParallelSync;
 
 namespace Nethermind.JsonRpc.Modules.Eth.Query;
@@ -41,6 +44,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
     private readonly IEthCapabilitiesProvider? _capabilitiesProvider;
     private readonly ISyncProgressResolver? _syncProgressResolver;
     private readonly ISyncConfig? _syncConfig;
+    private readonly Func<BlockHeader?, bool>? _hasFullStateForBlock;
     private readonly ILogger _logger;
     private readonly object _syncLock = new();
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -67,7 +71,8 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         bool startBackground = true,
         ILogManager? logManager = null,
         ISyncProgressResolver? syncProgressResolver = null,
-        ISyncConfig? syncConfig = null)
+        ISyncConfig? syncConfig = null,
+        IStateReader? stateReader = null)
         : this(
             dir,
             blockFinder,
@@ -78,6 +83,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             capabilitiesProvider,
             syncProgressResolver,
             syncConfig,
+            stateReader is not null ? stateReader.HasFullStateForBlock : null,
             startBackground,
             logManager)
     {
@@ -105,6 +111,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
             capabilitiesProvider,
             syncProgressResolver,
             syncConfig,
+            blockchainBridge.HasFullStateForBlock,
             startBackground: startTimer,
             logManager)
     {
@@ -120,6 +127,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         IEthCapabilitiesProvider? capabilitiesProvider,
         ISyncProgressResolver? syncProgressResolver,
         ISyncConfig? syncConfig,
+        Func<BlockHeader?, bool>? hasFullStateForBlock,
         bool startBackground,
         ILogManager? logManager)
     {
@@ -132,6 +140,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
         _capabilitiesProvider = capabilitiesProvider;
         _syncProgressResolver = syncProgressResolver;
         _syncConfig = syncConfig;
+        _hasFullStateForBlock = hasFullStateForBlock;
         _logger = (logManager ?? LimboLogs.Instance).GetClassLogger<Mip16IndexService>();
         if (startBackground)
         {
@@ -297,13 +306,20 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
             }
 
-            ulong FindReadyFloor(ulong searchStart)
+            ulong FindReadyFloor(ulong searchStart, ulong? upperHint = null)
             {
                 if (searchStart > headNum) return searchStart;
                 if (BlockReady(searchStart)) return searchStart;
-                if (!BlockReady(headNum)) return headNum + 1;
-                ulong lo = searchStart + 1;
                 ulong hi = headNum;
+                if (upperHint is { } hint && hint > searchStart && hint < headNum && BlockReady(hint))
+                {
+                    hi = hint;
+                }
+                else if (!BlockReady(headNum))
+                {
+                    return headNum + 1;
+                }
+                ulong lo = searchStart + 1;
                 while (lo < hi)
                 {
                     ulong mid = lo + (hi - lo) / 2;
@@ -325,29 +341,35 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 : caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled));
 
             // When an ancient feed was intentionally skipped (e.g. FastSync with DownloadReceiptsInFastSync=false),
-            // blocks at or below the sync pivot will never receive receipts; treat pivot + 1 as an authoritative floor
-            // for non-empty indexes while never skipping transient gaps above the pivot.
+            // SyncProgressResolver.SyncPivot may later advance with finalized state beyond the original fast-sync pivot.
+            // Treat pivot + 1 as an upper bound on skipped history (never skipping a transiently missing first post-pivot
+            // block), while discovering the actual receipt boundary from retainedFloor / nextNum upward.
             bool hasSkippedAncientFeed = !ancientHistoryPending &&
                 ((caps is not null && (caps.Blocks.Disabled || caps.Receipts.Disabled)) ||
                  (_syncConfig is { FastSync: true } && (!_syncConfig.DownloadBodiesInFastSync || !_syncConfig.DownloadReceiptsInFastSync)));
             ulong skippedPivot = _syncProgressResolver?.SyncPivot.BlockNumber is > 0 and var sp
                 ? sp
                 : (_syncConfig?.PivotNumber ?? 0UL);
-            ulong skippedFeedFloor = hasSkippedAncientFeed && skippedPivot > 0 && skippedPivot < ulong.MaxValue
+            ulong skippedFeedBound = hasSkippedAncientFeed && skippedPivot > 0 && skippedPivot < ulong.MaxValue
                 ? skippedPivot + 1
                 : 0UL;
-            ulong effectiveRetainedFloor = Math.Max(retainedFloor, skippedFeedFloor);
+            ulong effectiveRetainedFloor = Math.Max(retainedFloor, skippedFeedBound);
+
+            // While an enabled descending ancient download has not yet reached the existing indexed tip,
+            // wait instead of discarding the existing index and rebuilding from a moving partial floor.
+            if (ancientHistoryPending && eng.IndexedRange() is { } indexed && indexed.hi < effectiveRetainedFloor)
+                return;
 
             bool dirty = false;
             // If rolling pruning already removed the canonical header at our indexed tip, restart at the retained floor
             // before Reconcile fails looking up that pruned header.
             if (eng.IndexedRange() is { } preRng &&
                 preRng.hi < effectiveRetainedFloor &&
-                effectiveRetainedFloor <= headNum &&
                 _blockFinder.FindHeader(preRng.hi) is null)
             {
-                ulong restartAt = FindReadyFloor(effectiveRetainedFloor);
-                if (restartAt <= headNum)
+                ulong searchFrom = Math.Max(preRng.hi + 1, retainedFloor);
+                ulong restartAt = FindReadyFloor(searchFrom, effectiveRetainedFloor);
+                if (restartAt <= headNum && restartAt <= effectiveRetainedFloor)
                 {
                     eng.ResetToStart(restartAt);
                     dirty = true;
@@ -389,6 +411,9 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
 
                     ulong start = FindReadyFloor(nextNum);
                     if (start > headNum) return;
+                    // Do not skip past a known post-pivot boundary on a transient miss at the first post-pivot block.
+                    if (start > nextNum && skippedFeedBound > 0 && start > Math.Max(retainedFloor, skippedFeedBound))
+                        return;
                     if (start != nextNum)
                     {
                         eng.SetStartBlockIfEmpty(start);
@@ -397,16 +422,73 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                 }
                 else
                 {
+                    bool didReset = false;
                     // If pruning or an intentionally skipped ancient feed permanently left nextNum unreadable on a
-                    // non-empty index, restart from the retained/post-pivot floor. Transient misses above it still retry.
-                    if (nextNum < effectiveRetainedFloor && effectiveRetainedFloor <= headNum && !BlockReady(nextNum))
+                    // non-empty index, discover the actual retained suffix without jumping past a transiently missing
+                    // boundary block (e.g. first post-pivot block when head = suffixStart + 1 is readable).
+                    if (nextNum < effectiveRetainedFloor && !BlockReady(nextNum))
                     {
-                        ulong restartAt = FindReadyFloor(effectiveRetainedFloor);
-                        if (restartAt <= headNum)
+                        ulong searchFrom = Math.Max(nextNum, retainedFloor);
+                        ulong restartAt = FindReadyFloor(searchFrom, effectiveRetainedFloor);
+                        if (restartAt <= headNum && restartAt <= effectiveRetainedFloor)
                         {
                             eng.ResetToStart(restartAt);
                             nextNum = restartAt;
                             dirty = true;
+                            didReset = true;
+                        }
+                    }
+
+                    if (!didReset && !ancientHistoryPending && _receiptFinder is RegeneratingReceiptFinder && !BlockReady(nextNum))
+                    {
+                        // Under Receipt.DeriveFromState with rolling flat history, parent state can expire without
+                        // moving block/receipt floors. Confirm expiry of the required parent state before resetting.
+                        ulong probe = nextNum;
+                        while (probe <= headNum)
+                        {
+                            if (_shutdownCts.IsCancellationRequested) return;
+                            Block? pb = _blockFinder.FindBlock(probe);
+                            if (pb is null || pb.Transactions.Length != 0) break;
+                            probe++;
+                        }
+
+                        if (probe <= headNum && probe > 0)
+                        {
+                            bool HasParentFullState(ulong bn)
+                            {
+                                BlockHeader? hdr = _blockFinder.FindHeader(bn);
+                                if (hdr is null || bn == 0) return false;
+                                BlockHeader? parent = _blockFinder.FindHeader(hdr.ParentHash!, BlockTreeLookupOptions.TotalDifficultyNotNeeded, bn - 1);
+                                if (parent is null) return false;
+                                if (_hasFullStateForBlock is not null) return _hasFullStateForBlock(parent);
+                                return caps is not null && !caps.State.Disabled && caps.State.OldestBlock is { } sf && sf <= parent.Number;
+                            }
+
+                            if (!HasParentFullState(probe))
+                            {
+                                // Binary search [probe + 1 .. headNum] for the lowest block whose parent state is retained.
+                                ulong stateReadyStart = headNum + 1;
+                                if (probe < headNum && HasParentFullState(headNum))
+                                {
+                                    ulong sLo = probe + 1;
+                                    ulong sHi = headNum;
+                                    while (sLo < sHi)
+                                    {
+                                        if (_shutdownCts.IsCancellationRequested) return;
+                                        ulong mid = sLo + (sHi - sLo) / 2;
+                                        if (HasParentFullState(mid)) sHi = mid;
+                                        else sLo = mid + 1;
+                                    }
+                                    stateReadyStart = sLo;
+                                }
+
+                                if (stateReadyStart <= headNum && BlockReady(stateReadyStart))
+                                {
+                                    eng.ResetToStart(stateReadyStart);
+                                    nextNum = stateReadyStart;
+                                    dirty = true;
+                                }
+                            }
                         }
                     }
                 }

@@ -3250,9 +3250,17 @@ internal static unsafe partial class Mip16Index
         }
     }
 
+    private static byte[] ReadLiveLog(string path)
+    {
+        using FileStream reader = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] bytes = new byte[checked((int)reader.Length)];
+        reader.ReadExactly(bytes);
+        return bytes;
+    }
+
     private static (LiveRam ram, FileStream? file, long validLen, bool torn) OpenAndReplayLiveLog(string path, ulong expectFirst, byte[]? prevHash, bool writable)
     {
-        byte[] raw = File.ReadAllBytes(path);
+        byte[] raw = ReadLiveLog(path);
         if (raw.Length < WalHeaderLen || !raw.AsSpan(0, 8).SequenceEqual(WalMagic))
             throw new IOException($"{path}: bad LVWL0003 header");
         ulong fileFirst = BinaryPrimitives.ReadUInt64LittleEndian(raw.AsSpan(8, 8));
@@ -3642,7 +3650,7 @@ internal static unsafe partial class Mip16Index
             if (m.LiveGen > 0)
             {
                 Span<byte> hdr = stackalloc byte[WalHeaderLen];
-                using FileStream fs = File.OpenRead(LiveLogPath(dir, m.LiveGen));
+                using FileStream fs = new(LiveLogPath(dir, m.LiveGen), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 if (fs.ReadAtLeast(hdr, hdr.Length, throwOnEndOfStream: false) >= WalHeaderLen &&
                     hdr[..8].SequenceEqual(WalMagic))
                     return BinaryPrimitives.ReadUInt64LittleEndian(hdr[8..16]);
@@ -3819,7 +3827,7 @@ internal static unsafe partial class Mip16Index
                 foreach (HistorySegment s in _segs) s.VerifyIntegrity();
                 if (_liveGen > 0)
                 {
-                    byte[] raw = File.ReadAllBytes(LiveLogPath(_dir, _liveGen));
+                    byte[] raw = ReadLiveLog(LiveLogPath(_dir, _liveGen));
                     if (raw.Length < WalHeaderLen || !raw.AsSpan(0, 8).SequenceEqual(WalMagic))
                         throw new IOException("corrupt LVWL0003 header");
                 }
@@ -4244,7 +4252,7 @@ internal static unsafe partial class Mip16Index
                     bool hasHb = TryHashlessBoundaryLocked(out ulong hb);
                     // A syncing node cannot establish a fork below the imported snapshot yet.
                     if (hasHb && headNum < hb) return NextBlockLocked();
-                    if (headNum < _startBlock) { RollbackToLocked(0, false); _anchor = null; ClearAnchor(_dir); return _startBlock; }
+                    if (headNum < _startBlock) return NextBlockLocked();
                     ulong checkHi = Math.Min(hi, headNum);
                     if (!_live.IsEmpty && checkHi >= _live.LoBlock)
                     {
@@ -4297,6 +4305,7 @@ internal static unsafe partial class Mip16Index
                             byte[] canon = getHash(top) ?? throw new IOException($"canonical hash unavailable at block {top}");
                             if (canon.AsSpan().SequenceEqual(seg.HiHash))
                             {
+                                if (top == headNum && top < hi) return NextBlockLocked();
                                 if (top < hi) RollbackToLocked(top, true);
                                 HealAnchorLocked(hasHb, hb);
                                 return top + 1;
