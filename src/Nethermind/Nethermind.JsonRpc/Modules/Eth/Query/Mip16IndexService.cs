@@ -420,7 +420,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                     BlockHeader? hdr = _blockFinder.FindHeader(bn);
                     if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
                     if (hdr.ReceiptsRoot == Keccak.EmptyTreeHash) return true;
-                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
+                    return _receiptStorage.HasDurableBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
                 }
                 Block? b = _blockFinder.FindBlock(bn);
                 if (b is null) return false;
@@ -578,7 +578,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                                 BlockHeader? hdr = _blockFinder.FindHeader(bn);
                                 if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
                                 if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
-                                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
+                                    return _receiptStorage.HasDurableBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
                             }
                             else
                             {
@@ -693,7 +693,7 @@ public sealed class Mip16IndexService : IStoppableService, IDisposable
                                 BlockHeader? hdr = _blockFinder.FindHeader(bn);
                                 if (hdr is null || !_blockFinder.HasBlock(bn, hdr.Hash!)) return false;
                                 if (hdr.ReceiptsRoot != Keccak.EmptyTreeHash)
-                                    return _receiptStorage.HasBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
+                                    return _receiptStorage.HasDurableBlock(bn, hdr.Hash!) || CanRegenerateFromState(bn);
                             }
                             else
                             {

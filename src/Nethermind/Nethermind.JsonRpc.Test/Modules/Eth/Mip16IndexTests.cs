@@ -2837,6 +2837,11 @@ public class Mip16IndexTests
                 ulong bn = ci.ArgAt<ulong>(0);
                 return (bn <= prefixEnd || bn > stateFloor) && chain.ReceiptStorage.HasBlock(bn, ci.ArgAt<Hash256>(1));
             });
+            partialStorage.HasDurableBlock(Arg.Any<ulong>(), Arg.Any<Hash256>()).Returns(ci =>
+            {
+                ulong bn = ci.ArgAt<ulong>(0);
+                return (bn <= prefixEnd || bn > stateFloor) && chain.ReceiptStorage.HasDurableBlock(bn, ci.ArgAt<Hash256>(1));
+            });
             partialStorage.Get(Arg.Any<Block>(), Arg.Any<bool>(), Arg.Any<bool>()).Returns(ci =>
             {
                 Block blk = ci.Arg<Block>();
@@ -2997,6 +3002,92 @@ public class Mip16IndexTests
                 Assert.That(cdnSelClauses, Is.Not.Null);
                 Assert.That(cdnSelClauses![0][0], Is.EqualTo(Mip16Index.HashTagAddr(Mip16Index.TagTraceTo, toBytes)));
             }
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task Mip16IndexService_DeriveFromStateBackfillRejectsCacheOnlyLruHoleAtSuffixStart()
+    {
+        using TestRpcBlockchain chain = await TestRpcBlockchain.ForTest(SealEngineType.NethDev).Build();
+        ulong firstTxBlk = (ulong)chain.BlockTree.Head!.Number + 1;
+        for (int b = 0; b < 5; b++)
+        {
+            ulong nonce = chain.ReadOnlyState.GetNonce(TestItem.AddressA);
+            Transaction tx = Build.A.Transaction.WithTo(TestItem.AddressC).WithValue(1).WithNonce(nonce).WithGasLimit(100_000).WithGasPrice(20.GWei).SignedAndResolved(TestItem.PrivateKeyA).TestObject;
+            await chain.AddBlock(tx);
+        }
+        ulong head = (ulong)chain.BlockTree.Head!.Number;
+        ulong suffixStart = firstTxBlk + 2;
+        IReceiptFinder fullReceipts = chain.Container.ResolveKeyed<IReceiptFinder>(IReceiptFinder.RegenerableKey);
+
+        string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-lruhole-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            // Seed existing suffix [suffixStart..head].
+            using (Mip16IndexService seed = new(dir, chain.BlockFinder, chain.Bridge, fullReceipts, chain.SpecProvider, null, startTimer: false))
+            {
+                seed.Engine.SetStartBlockIfEmpty(suffixStart);
+                seed.SyncToHead();
+                Assert.That(seed.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+            }
+
+            // Under DeriveFromState, 1..(suffixStart - 1) are durable on disk, while suffixStart's receipts exist ONLY
+            // in the LRU cache (HasBlock == true, HasDurableBlock == false) after its parent state expired.
+            bool suffixStartDurable = false;
+            IReceiptStorage lruStorage = Substitute.For<IReceiptStorage>();
+            lruStorage.HasBlock(Arg.Any<ulong>(), Arg.Any<Hash256>()).Returns(ci =>
+                chain.ReceiptStorage.HasBlock(ci.ArgAt<ulong>(0), ci.ArgAt<Hash256>(1)));
+            lruStorage.HasDurableBlock(Arg.Any<ulong>(), Arg.Any<Hash256>()).Returns(ci =>
+            {
+                ulong bn = ci.ArgAt<ulong>(0);
+                return (bn != suffixStart || suffixStartDurable) && chain.ReceiptStorage.HasDurableBlock(bn, ci.ArgAt<Hash256>(1));
+            });
+            lruStorage.Get(Arg.Any<Block>(), Arg.Any<bool>(), Arg.Any<bool>()).Returns(ci =>
+                chain.ReceiptStorage.Get(ci.Arg<Block>()));
+
+            Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv> failingEnv =
+                Substitute.For<Nethermind.State.OverridableEnv.IShareableOverridableEnvSource<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv>>();
+            failingEnv.TryBuildAndOverrideAtTarget(Arg.Any<BlockHeader>(), Arg.Any<Dictionary<Address, AccountOverride>?>(), out Arg.Any<Nethermind.State.OverridableEnv.Scope<Nethermind.Consensus.Receipts.ReceiptsRegenerationEnv>?>())
+                .Returns(false);
+            Nethermind.Consensus.Receipts.ReceiptsRegenerator regenerator = new(
+                failingEnv,
+                chain.SpecProvider,
+                new ReceiptsRootCalculator(),
+                chain.Container.Resolve<Nethermind.Crypto.IEthereumEcdsa>(),
+                Nethermind.Consensus.NoPoS.Instance,
+                LimboLogs.Instance);
+            Nethermind.Consensus.Receipts.RegeneratingReceiptFinder regenFinder = new(lruStorage, lruStorage, chain.BlockFinder, regenerator);
+
+            Nethermind.Facade.IBlockchainBridge stateBridge = Substitute.For<Nethermind.Facade.IBlockchainBridge>();
+            stateBridge.RecoverTxSender(Arg.Any<Transaction>(), Arg.Any<bool>()).Returns(ci => chain.Bridge.RecoverTxSender(ci.ArgAt<Transaction>(0), ci.ArgAt<bool>(1)));
+            // Parent state expired for suffixStart (parent == suffixStart - 1), retained only for suffixStart + 1..head.
+            stateBridge.HasFullStateForBlock(Arg.Any<BlockHeader?>()).Returns(ci => ci.Arg<BlockHeader?>() is { } hdr && (ulong)hdr.Number >= suffixStart);
+
+            IEthCapabilitiesProvider caps = Substitute.For<IEthCapabilitiesProvider>();
+            caps.GetCapabilities().Returns(new EthCapabilities(
+                new ChainHead(head, chain.BlockTree.Head!.Hash!),
+                new ResourceAvailability(false, suffixStart),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, 1UL),
+                new ResourceAvailability(false, suffixStart)));
+
+            using Mip16IndexService reopened = new(
+                dir, chain.BlockFinder, stateBridge, regenFinder, chain.SpecProvider, null,
+                startTimer: false, capabilitiesProvider: caps, receiptStorage: lruStorage);
+
+            // Cache-only LRU hit at suffixStart with expired parent state must NOT let backfill discard [suffixStart..head].
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((suffixStart, head)));
+
+            // Once suffixStart has durable receipts on disk, backfill cleanly resets and indexes [1..head].
+            suffixStartDurable = true;
+            reopened.SyncToHead();
+            Assert.That(reopened.Engine.IndexedRange(), Is.EqualTo((1UL, head)));
         }
         finally
         {
