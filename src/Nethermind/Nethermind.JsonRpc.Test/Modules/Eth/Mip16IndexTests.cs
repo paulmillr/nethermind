@@ -941,11 +941,14 @@ public class Mip16IndexTests
         }
     }
 
-    [Test]
+    [Test, NonParallelizable]
     public async Task PushBlock_SealAndCompact_AllowsConcurrentReaders()
     {
         string dir = Path.Combine(Path.GetTempPath(), "mip16-cs-conc-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
+        using ManualResetEventSlim enteredSegWrite = new(false);
+        using ManualResetEventSlim releaseSegWrite = new(false);
+        Task? writer = null;
         try
         {
             Dictionary<ulong, byte[]> hashes = [];
@@ -957,33 +960,52 @@ public class Mip16IndexTests
             using Mip16Index.Engine eng = Mip16Index.Engine.Open(dir, 1, sealBlocks: 2, unfinalizedWindow: 1, compactFanin: 2);
             eng.PushBlock(TestEvent(1, 1, hashes[0], true, 1, [new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr), 0)]));
 
-            using CancellationTokenSource cts = new();
-            int readOps = 0;
-            Task reader = Task.Run(() =>
+            try
             {
-                while (!cts.IsCancellationRequested)
+                int paused = 0;
+                Mip16Index.FailPointHook = op =>
                 {
-                    if (eng.TryQueryCandidatesBatchPlan((fl, tr) => Mip16Index.BuildTxClauses(fl, tr, [addr], null, null), 1, 1, false, false, 64, GetHash, out List<Mip16Index.BlockTx> cands, out _, out _))
+                    if (op == "seg.write" && Interlocked.Exchange(ref paused, 1) == 0)
                     {
-                        Assert.That(cands, Has.Count.EqualTo(1));
+                        enteredSegWrite.Set();
+                        releaseSegWrite.Wait(5_000);
                     }
-                    Interlocked.Increment(ref readOps);
+                };
+
+                writer = Task.Run(() =>
+                {
+                    for (ulong b = 2; b <= 24; b++)
+                    {
+                        List<Mip16Index.Posting> posts = b % 3 == 0 ? [new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr), 0)] : [];
+                        eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 1, posts));
+                    }
+                    eng.FlushSealed();
+                });
+
+                Assert.That(enteredSegWrite.Wait(5_000), Is.True, "writer should reach seg.write while sealing");
+
+                // While the writer is paused inside seg.write, a concurrent reader MUST succeed without blocking on a write lock.
+                bool ok = eng.TryQueryCandidatesBatchPlan(
+                    (fl, tr) => Mip16Index.BuildTxClauses(fl, tr, [addr], null, null),
+                    1, 1, desc: false, needTraces: false, maxBlocks: 64, GetHash,
+                    out List<Mip16Index.BlockTx> cands, out _, out _);
+
+                releaseSegWrite.Set();
+                await writer;
+                writer = null;
+
+                using (Assert.EnterMultipleScope())
+                {
+                    Assert.That(ok, Is.True, "reader must succeed while writer is paused in seg.write");
+                    Assert.That(cands, Is.EqualTo(new List<Mip16Index.BlockTx> { new(1, 0) }));
+                    Assert.That(eng.CoversRange(1, 24, true, GetHash), Is.True);
                 }
-            });
-
-            for (ulong b = 2; b <= 24; b++)
-            {
-                List<Mip16Index.Posting> posts = b % 3 == 0 ? [new(Mip16Index.HashTagAddr(Mip16Index.TagTxFrom, addr), 0)] : [];
-                eng.PushBlock(TestEvent(b, 1, hashes[b - 1], true, 1, posts));
             }
-            eng.FlushSealed();
-            cts.Cancel();
-            await reader;
-
-            using (Assert.EnterMultipleScope())
+            finally
             {
-                Assert.That(readOps, Is.GreaterThan(0));
-                Assert.That(eng.CoversRange(1, 24, true, GetHash), Is.True);
+                Mip16Index.FailPointHook = null;
+                releaseSegWrite.Set();
+                if (writer is not null) await writer;
             }
         }
         finally
